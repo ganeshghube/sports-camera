@@ -7,6 +7,15 @@ New: env configuration, AUTO/GPU/CPU device, independent detection/display
 resolution, SHOW_DEBUG_WINDOW, camera auto-reconnect, and a failure-tolerant
 WebSocket publisher (ball_detection / status) with remote commands.
 
+Tracking improvements (this revision):
+  * Constant-velocity Kalman filter (time-based dt) replaces the fixed EMA.
+  * Tracker is corrected ONLY when a NEW inference result arrives; between
+    inferences it coasts. (Previously the same stale detection was re-fed every
+    camera frame, which flattened the velocity estimate toward zero.)
+  * Motion-gated candidate selection around the predicted position.
+  * Colour/false-positive checks run on the frame the detection came from.
+  * Inference latency compensation in the prediction horizon.
+
 The tracker NEVER changes the official score; it only publishes detections.
 """
 
@@ -102,9 +111,21 @@ MOTOR_SLEW_STEP = _env("MOTOR_SLEW_STEP", 35, int)
 CONTROL_INTERVAL = _env("CONTROL_INTERVAL", 0.03, float)
 PAN_REVERSE = _env("PAN_REVERSE", False, bool)
 TILT_REVERSE = _env("TILT_REVERSE", True, bool)
-TRACK_SMOOTHING = _env("TRACK_SMOOTHING", 0.70, float)
+TRACK_SMOOTHING = _env("TRACK_SMOOTHING", 0.70, float)   # kept for compatibility
 PREDICTION_SECONDS = _env("PREDICTION_SECONDS", 0.06, float)
 MAX_PREDICTION_PX = _env("MAX_PREDICTION_PX", 220, float)
+
+# Kalman / gating tuning (new)
+KALMAN_ACCEL_NOISE = _env("KALMAN_ACCEL_NOISE", 4000.0, float)  # px/s^2, high = trust measurements
+KALMAN_MEAS_NOISE = _env("KALMAN_MEAS_NOISE", 3.0, float)       # px std-dev of detection centre
+COAST_MAX_SEC = _env("COAST_MAX_SEC", 0.6, float)               # max time to coast without a detection
+LATENCY_COMP = _env("LATENCY_COMP", 0.5, float)                 # fraction of inference latency compensated
+GATE_MIN_FRAC = _env("GATE_MIN_FRAC", 0.05, float)              # min gate radius as fraction of frame width
+
+# Accuracy / display (new)
+ROI_SIZE = _env("ROI_SIZE", 640, int)                  # native-pixel crop around the ball for high-res re-detection
+PREVIEW_DRAW_BOX = _env("PREVIEW_DRAW_BOX", True, bool)  # draw the green ball box into the web preview frames
+BOX_MAX_COAST_SEC = _env("BOX_MAX_COAST_SEC", 0.15, float)  # hide predicted box if no real detection this long
 
 SERIAL_PORT = _env("SERIAL_PORT", "COM5")
 SERIAL_BAUDRATE = _env("SERIAL_BAUDRATE", 115200, int)
@@ -395,6 +416,21 @@ class Detector:
             return []
 
 
+def _detect_roi(detector, frame, cx, cy, size):
+    """Run the detector on a native-resolution crop around (cx, cy); boxes mapped back to full frame.
+    A small cricket ball keeps far more pixels than when the whole 1080p frame is shrunk to 416."""
+    h, w = frame.shape[:2]
+    size = int(min(size, w, h))
+    x0 = int(max(0, min(w - size, cx - size / 2)))
+    y0 = int(max(0, min(h - size, cy - size / 2)))
+    crop = frame[y0:y0 + size, x0:x0 + size]
+    out = []
+    for d in detector.detect(crop):
+        x1, y1, x2, y2 = d["box"]
+        out.append({"box": (x1 + x0, y1 + y0, x2 + x0, y2 + y0), "confidence": d["confidence"]})
+    return out
+
+
 def classify_ball_color(frame, box):
     """Lightweight crop-only red/white ball identification & false-positive scoring.
 
@@ -480,7 +516,13 @@ class StaticFalsePositiveTracker:
         return 0.0
 
 
-def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y=None, frame=None, static_fp=None):
+def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y=None, frame=None,
+                     static_fp=None, gate_px=None):
+    """Pick the most plausible ball among detections.
+
+    prev_x/prev_y is the (predicted) track position; gate_px is the radius around it where
+    a detection is considered consistent with the current track.
+    """
     if not detections:
         return None
     candidates = detections
@@ -500,6 +542,7 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
             return None
         candidates = filtered
 
+    have_track = prev_x is not None and prev_y is not None
     enriched = []
     for d in candidates:
         cx = (d["box"][0] + d["box"][2]) / 2.0
@@ -507,17 +550,28 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
         color, plausible, c_adj = classify_ball_color(frame, d["box"])
         if not plausible and d["confidence"] < 0.55:
             continue
+        # Far outside the motion gate of an established track -> almost surely a false positive
+        if have_track and gate_px:
+            dist0 = ((cx - prev_x) ** 2 + (cy - prev_y) ** 2) ** 0.5
+            if dist0 > 3.0 * gate_px and d["confidence"] < 0.5:
+                continue
         fp_pen = static_fp.penalty(cx, cy, d["confidence"]) if static_fp is not None else 0.0
         enriched.append({**d, "_cx": cx, "_cy": cy, "ball_color": color, "_adj": c_adj + fp_pen})
 
     if not enriched:
         return None
 
-    if prev_x is not None and prev_y is not None:
+    if have_track:
         def score(d):
             dist = ((d["_cx"] - prev_x) ** 2 + (d["_cy"] - prev_y) ** 2) ** 0.5
             dist_penalty = min(0.85, dist / max(frame_w or 640, 1))
-            return d["confidence"] * 1.5 + d["_adj"] - dist_penalty * 0.65
+            gate_pen = 0.0
+            if gate_px:
+                if dist <= gate_px:
+                    gate_pen = -0.15  # bonus for being inside the motion gate
+                else:
+                    gate_pen = min(0.6, (dist - gate_px) / gate_px * 0.3)
+            return d["confidence"] * 1.5 + d["_adj"] - dist_penalty * 0.65 - gate_pen
         best = max(enriched, key=score)
     else:
         best = max(enriched, key=lambda x: x["confidence"] + x["_adj"])
@@ -533,59 +587,162 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
 
 # ------------------------------------------------------------ TRACKER
 class BallTracker:
-    """Low-latency ball state with smoothing and short-horizon prediction.
+    """Kalman-filter ball tracker (state: x, y, vx, vy) with time-based prediction.
 
-    Detection remains the source of truth. Smoothing only reduces camera/model
-    jitter; prediction is intentionally capped so a missed ball cannot make the
-    pan/tilt system jump across the frame.
+    * update(ball, now)  - call ONLY when a new inference result is available
+                           (ball=None means inference ran and found nothing).
+    * coast(now)         - call on frames between inferences; advances the state
+                           by elapsed time and returns a predicted ball dict.
+    * predict()          - short-horizon (latency-compensated) target for motors.
+
+    Detection remains the source of truth; prediction is capped by MAX_PREDICTION_PX
+    so a missed ball cannot make the pan/tilt system jump across the frame.
     """
     def __init__(self):
+        self.latency = 0.0
         self.reset()
 
     def reset(self):
+        self._drop()
+        self.trail = []
+
+    def _drop(self):
+        self.initialized = False
+        self.state = np.zeros(4, dtype=np.float64)
+        self.P = np.eye(4, dtype=np.float64) * 1e4
+        self.t = None          # timestamp the state is valid for
+        self.t_meas = None     # timestamp of last real measurement
+        self.hits = 0
+        self.last_seen = 0
+        self.last_ball = None
+        self.last_meas_xy = None
         self.previous_x = self.previous_y = self.previous_time = None
         self.velocity_x = self.velocity_y = 0.0
         self.filtered_x = self.filtered_y = None
-        self.last_seen = 0
-        self.trail = []
 
-    def update(self, ball):
-        now = time.perf_counter()
+    def _sync_public(self):
+        self.filtered_x = float(self.state[0])
+        self.filtered_y = float(self.state[1])
+        self.velocity_x = float(self.state[2])
+        self.velocity_y = float(self.state[3])
+
+    def _predict_to(self, now):
+        if self.t is None:
+            self.t = now
+            return
+        dt = now - self.t
+        if dt <= 0:
+            return
+        dt = min(dt, 0.3)
+        F = np.eye(4)
+        F[0, 2] = dt
+        F[1, 3] = dt
+        q = KALMAN_ACCEL_NOISE ** 2
+        dt2, dt3, dt4 = dt * dt, dt ** 3, dt ** 4
+        Q = q * np.array([
+            [dt4 / 4, 0, dt3 / 2, 0],
+            [0, dt4 / 4, 0, dt3 / 2],
+            [dt3 / 2, 0, dt2, 0],
+            [0, dt3 / 2, 0, dt2],
+        ])
+        self.state = F @ self.state
+        self.P = F @ self.P @ F.T + Q
+        self.t = now
+        self._sync_public()
+
+    def update(self, ball, now=None):
+        now = time.perf_counter() if now is None else now
         if ball is None:
             self.last_seen += 1
+            if self.initialized:
+                self._predict_to(now)
+                if self.last_seen > MAX_LOST_FRAMES or (now - (self.t_meas or now)) > COAST_MAX_SEC:
+                    self._drop()
             return None
-        x, y = float(ball["x"]), float(ball["y"])
-        if self.filtered_x is None:
-            fx, fy = x, y
-        else:
-            dist = ((x - self.filtered_x) ** 2 + (y - self.filtered_y) ** 2) ** 0.5
-            # Real-time high-speed ball lock: snap 100% when ball is moving rapidly (150 km/h)
-            if dist > 8.0:
-                a = 0.98
-            else:
-                a = max(0.60, min(0.98, TRACK_SMOOTHING))
-            fx = self.filtered_x + a * (x - self.filtered_x)
-            fy = self.filtered_y + a * (y - self.filtered_y)
 
-        if self.previous_x is not None and self.previous_time is not None:
-            dt = now - self.previous_time
-            if dt > 0.001:
-                raw_vx = (x - self.previous_x) / dt
-                raw_vy = (y - self.previous_y) / dt
-                self.velocity_x = 0.20 * self.velocity_x + 0.80 * raw_vx
-                self.velocity_y = 0.20 * self.velocity_y + 0.80 * raw_vy
-        self.filtered_x, self.filtered_y = fx, fy
-        self.previous_x, self.previous_y, self.previous_time = x, y, now
+        x, y = float(ball["x"]), float(ball["y"])
+        conf = float(ball.get("confidence", 0.5))
+        r_std = KALMAN_MEAS_NOISE * (1.6 - min(1.0, max(0.0, conf)))
+        R = np.eye(2) * (r_std ** 2)
+
+        if not self.initialized:
+            self.state = np.array([x, y, 0.0, 0.0], dtype=np.float64)
+            self.P = np.diag([r_std ** 2, r_std ** 2, 1e5, 1e5]).astype(np.float64)
+            self.t = now
+            self.initialized = True
+            self.hits = 1
+        else:
+            self._predict_to(now)
+            H = np.zeros((2, 4))
+            H[0, 0] = 1.0
+            H[1, 1] = 1.0
+            z = np.array([x, y])
+            innov = z - H @ self.state
+            S = H @ self.P @ H.T + R
+            K = self.P @ H.T @ np.linalg.inv(S)
+            self.state = self.state + K @ innov
+            self.P = (np.eye(4) - K @ H) @ self.P
+            self.hits += 1
+
+        self.t_meas = now
         self.last_seen = 0
+        self.previous_x, self.previous_y, self.previous_time = x, y, now
+        self.last_meas_xy = (x, y)
+        self._sync_public()
+        fx, fy = self.filtered_x, self.filtered_y
         self.trail.append([int(round(fx)), int(round(fy))])
         if len(self.trail) > 20:
             self.trail.pop(0)
-        return {**ball, "x": fx, "y": fy, "vx": round(self.velocity_x, 1), "vy": round(self.velocity_y, 1)}
+        self.last_ball = dict(ball)
+        return {**ball, "x": fx, "y": fy,
+                "vx": round(self.velocity_x, 1), "vy": round(self.velocity_y, 1),
+                "predicted": False}
+
+    def coast(self, now=None):
+        """Advance the track between inferences and return a predicted ball (or None)."""
+        now = time.perf_counter() if now is None else now
+        if not self.initialized or self.last_ball is None or self.t_meas is None:
+            return None
+        if (now - self.t_meas) > COAST_MAX_SEC:
+            return None
+        self._predict_to(now)
+        fx, fy = self.filtered_x, self.filtered_y
+        mx, my = self.last_meas_xy
+        ox, oy = fx - mx, fy - my
+        x1, y1, x2, y2 = self.last_ball["box"]
+        return {**self.last_ball,
+                "x": fx, "y": fy,
+                "box": (int(x1 + ox), int(y1 + oy), int(x2 + ox), int(y2 + oy)),
+                "vx": round(self.velocity_x, 1), "vy": round(self.velocity_y, 1),
+                "predicted": True}
+
+    def predict_at(self, now=None):
+        """Position at time `now` without mutating state (used for candidate gating)."""
+        if not self.initialized or self.t is None:
+            return None
+        now = time.perf_counter() if now is None else now
+        dt = max(0.0, min(0.3, now - self.t))
+        return (float(self.state[0] + self.state[2] * dt), float(self.state[1] + self.state[3] * dt))
+
+    def gate_px(self, now=None, frame_w=640):
+        """Radius around the predicted position within which a detection fits the track."""
+        if not self.initialized or self.hits < 2:
+            return None
+        speed = (self.velocity_x ** 2 + self.velocity_y ** 2) ** 0.5
+        base = max(40.0, GATE_MIN_FRAC * float(frame_w))
+        return base + speed * 0.10 + self.last_seen * 0.03 * float(frame_w)
 
     def predict(self, t=None):
-        if self.filtered_x is None:
+        if not self.initialized or self.t_meas is None:
             return None
-        horizon = PREDICTION_SECONDS if t is None else float(t)
+        now = time.perf_counter()
+        if (now - self.t_meas) > COAST_MAX_SEC:
+            return None
+        if t is None:
+            horizon = PREDICTION_SECONDS + LATENCY_COMP * min(0.15, max(0.0, self.latency))
+        else:
+            horizon = float(t)
+        horizon += max(0.0, min(0.3, now - (self.t or now)))
         dx = max(-MAX_PREDICTION_PX, min(MAX_PREDICTION_PX, self.velocity_x * horizon))
         dy = max(-MAX_PREDICTION_PX, min(MAX_PREDICTION_PX, self.velocity_y * horizon))
         return (self.filtered_x + dx, self.filtered_y + dy)
@@ -1210,12 +1367,13 @@ class Publisher:
 
 # ------------------------------------------------------------ DEBUG DRAWING
 def draw_ball(frame, ball):
+    """Draw ONLY a clean green box around the ball (no text, no extra graphics)."""
     if ball is None:
         return
-    x1, y1, x2, y2 = ball["box"]
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
-    cv2.putText(frame, f"BALL {ball['confidence']:.2f}", (x1, max(30, y1 - 10)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
+    x1, y1, x2, y2 = [int(v) for v in ball["box"]]
+    pad = 3
+    th = max(2, frame.shape[1] // 450)
+    cv2.rectangle(frame, (x1 - pad, y1 - pad), (x2 + pad, y2 + pad), (0, 255, 0), th, cv2.LINE_AA)
 
 
 def draw_debug_overlay(frame, ball, w, h, tracking, fps, device):
@@ -1436,14 +1594,15 @@ def main():
     last_tilt_cmd = 0
     motor_latency_ms = 0.0
     last_zoom_sig = None
+    inf_frame = None
     test_stats = {"frames": 0, "detected": 0, "missed": 0, "low_conf_rejected": 0, "red": 0, "white": 0}
 
     # Background inference worker keeps live camera preview & broadcast at full
     # camera FPS even when CPU YOLO inference takes 150-400ms (e.g. on Android).
     inf_lock = threading.Lock()
     inf_event = threading.Event()
-    inf_pending = {"frame": None, "frame_time": 0.0}
-    inf_result = {"detections": [], "elapsed": 0.0, "latency": 0.0, "seq": 0}
+    inf_pending = {"frame": None, "frame_time": 0.0, "hint": None}
+    inf_result = {"detections": [], "elapsed": 0.0, "latency": 0.0, "seq": 0, "frame": None}
     inf_stop = False
     last_inf_seq = 0
 
@@ -1455,12 +1614,18 @@ def main():
             with inf_lock:
                 f_copy = inf_pending["frame"]
                 f_time = inf_pending["frame_time"]
+                hint = inf_pending.get("hint")
                 inf_pending["frame"] = None
             if f_copy is None:
                 continue
             t0 = time.perf_counter()
             try:
-                dets = detector.detect(f_copy)
+                dets = []
+                if hint is not None:
+                    # Track active: look at the ball area in native resolution first
+                    dets = _detect_roi(detector, f_copy, hint[0], hint[1], ROI_SIZE)
+                if not dets:
+                    dets = detector.detect(f_copy)   # full-frame fallback / (re)acquisition
             except Exception as e:
                 log(f"Inference error: {e}")
                 dets = []
@@ -1470,6 +1635,7 @@ def main():
                 inf_result["detections"] = dets
                 inf_result["elapsed"] = el
                 inf_result["latency"] = lat
+                inf_result["frame"] = f_copy
                 inf_result["seq"] += 1
 
     inf_thread = threading.Thread(target=_inference_loop, daemon=True)
@@ -1549,6 +1715,7 @@ def main():
                     camera_fps_ema = inst_fps if camera_fps_ema <= 0 else (0.85 * camera_fps_ema + 0.15 * inst_fps)
             last_camera_frame_time = now
 
+            new_inf = False
             if detector.ready and state["tracking"]:
                 inference_due = (now - last_inference_at) >= (1.0 / max(1, AI_MAX_FPS))
                 if inference_due and frame_number % max(1, INFERENCE_EVERY_N_FRAMES) == 0:
@@ -1556,12 +1723,17 @@ def main():
                         if inf_pending["frame"] is None:
                             inf_pending["frame"] = frame.copy()
                             inf_pending["frame_time"] = cam.frame_time
+                            inf_pending["hint"] = (tracker.predict_at(now)
+                                                   if (tracker.initialized and tracker.last_seen <= 2) else None)
                             last_inference_at = now
                             inf_event.set()
                 with inf_lock:
                     if inf_result["seq"] != last_inf_seq:
                         last_inf_seq = inf_result["seq"]
                         last_detections = inf_result["detections"]
+                        inf_frame = inf_result.get("frame")
+                        tracker.latency = float(inf_result["latency"])
+                        new_inf = True
                         inference_times.append(inf_result["elapsed"])
                         latencies.append(inf_result["latency"])
                         del inference_times[:-100]
@@ -1570,18 +1742,26 @@ def main():
             else:
                 detections = []
 
-            raw_ball = select_best_ball(detections, w, h, tracker.filtered_x, tracker.filtered_y, frame=frame, static_fp=static_fp)
-            if raw_ball is not None and float(raw_ball.get("confidence", 0.0)) < MIN_TRACK_CONFIDENCE:
-                if state["tracking"]:
+            # Tracker is corrected ONLY by fresh inference results; between them it coasts.
+            if new_inf:
+                pred_xy = tracker.predict_at(now)
+                gate = tracker.gate_px(now, w)
+                raw_ball = select_best_ball(
+                    detections, w, h,
+                    pred_xy[0] if pred_xy else None, pred_xy[1] if pred_xy else None,
+                    frame=inf_frame if inf_frame is not None else frame,
+                    static_fp=static_fp, gate_px=gate,
+                )
+                if raw_ball is not None and float(raw_ball.get("confidence", 0.0)) < MIN_TRACK_CONFIDENCE:
                     test_stats["low_conf_rejected"] += 1
-                ball = None
+                    raw_ball = None
+                ball = tracker.update(raw_ball, now)
+                if ball is not None:
+                    last_detection_ts = time.time()
+            elif state["tracking"] and detector.ready:
+                ball = tracker.coast(now)
             else:
-                ball = raw_ball
-
-            tracked = tracker.update(ball)
-            if tracked is not None:
-                ball = tracked
-                last_detection_ts = time.time()
+                ball = None
 
             if state["tracking"]:
                 test_stats["frames"] += 1
@@ -1692,7 +1872,17 @@ def main():
                     "inference_ms": round(avg * 1000, 1),
                     "motor_target_x": round(w * TARGET_X, 1), "motor_target_y": round(h * TARGET_Y, 1),
                     "zoom_factor": zoom, "shot_active": follow_engaged,
+                    "predicted": bool(ball.get("predicted", False)),
                 })
+
+            # Green box on the ball (real detections, or very recent prediction only)
+            box_ball = None
+            if ball is not None:
+                age = (now - tracker.t_meas) if tracker.t_meas is not None else 999.0
+                if not ball.get("predicted", False) or age <= BOX_MAX_COAST_SEC:
+                    box_ball = ball
+            if PREVIEW_DRAW_BOX or SHOW_DEBUG_WINDOW:
+                draw_ball(frame, box_ball)
 
             if (PREVIEW_STREAM and pub.connected
                     and now - last_preview >= 1.0 / max(1, PREVIEW_FPS)):
@@ -1717,7 +1907,6 @@ def main():
                                        motor_latency_ms=motor_latency_ms, test_stats=test_stats))
 
             if SHOW_DEBUG_WINDOW:
-                draw_ball(frame, ball)
                 if SHOW_DEBUG_OVERLAY:
                     draw_debug_overlay(frame, ball, w, h, state["tracking"], inference_fps, detector.device_used or "NO AI")
                 disp = frame

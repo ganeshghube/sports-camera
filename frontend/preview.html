@@ -326,6 +326,7 @@
 
   function show(t,err=false){$("message").textContent=t;$("message").style.color=err?"var(--red)":"var(--muted)";}
 
+  // Draws ONLY a clean green box on the ball (no trail, outline, brackets, label or crosshair).
   function drawTracking(){
     const cw = tc.clientWidth || tc.offsetWidth || 640;
     const ch = tc.clientHeight || tc.offsetHeight || 360;
@@ -346,89 +347,14 @@
     const scale=Math.min(cw/frameW,ch/frameH);
     const ox=(cw-frameW*scale)/2, oy=(ch-frameH*scale)/2;
 
-    // Extrapolate box position based on real physical velocity between inference frames
-    let bx = detection.x, by = detection.y;
-    const b = detection.box ? [...detection.box] : [bx-16, by-16, bx+16, by+16];
-    const bw_orig = b[2] - b[0], bh_orig = b[3] - b[1];
-    if(detection.vx || detection.vy){
-      const dtExtrap = Math.max(0, Math.min((Date.now() - lastDetectionAt) / 1000, 0.25));
-      const dxExtrap = (detection.vx || 0) * dtExtrap;
-      const dyExtrap = (detection.vy || 0) * dtExtrap;
-      bx += dxExtrap;
-      by += dyExtrap;
-      b[0] = bx - bw_orig / 2;
-      b[1] = by - bh_orig / 2;
-      b[2] = bx + bw_orig / 2;
-      b[3] = by + bh_orig / 2;
-    }
+    // Box straight from the tracker (it already predicts between detections)
+    const b = detection.box || [detection.x-16, detection.y-16, detection.x+16, detection.y+16];
+    const cxp = ox + ((b[0]+b[2])/2)*scale, cyp = oy + ((b[1]+b[3])/2)*scale;
+    const bw = Math.max(14,(b[2]-b[0])*scale), bh = Math.max(14,(b[3]-b[1])*scale);
 
-    const bx1=ox+b[0]*scale, by1=oy+b[1]*scale;
-    const bw=Math.max(20,(b[2]-b[0])*scale), bh=Math.max(20,(b[3]-b[1])*scale);
-
-    tctx.save();
-    // Draw recent ball trajectory trail
-    if (Array.isArray(detection.trail) && detection.trail.length > 1) {
-      for (let i = 1; i < detection.trail.length; i++) {
-        const [px0, py0] = detection.trail[i - 1];
-        const [px1, py1] = detection.trail[i];
-        const alpha = i / detection.trail.length;
-        tctx.strokeStyle = `rgba(250, 204, 21, ${(0.25 + 0.7 * alpha).toFixed(2)})`;
-        tctx.lineWidth = 1.5 + 2.5 * alpha;
-        tctx.beginPath();
-        tctx.moveTo(ox + px0 * scale, oy + py0 * scale);
-        tctx.lineTo(ox + px1 * scale, oy + py1 * scale);
-        tctx.stroke();
-      }
-    }
-
-    // High-contrast outer stroke
-    tctx.strokeStyle="rgba(0,0,0,0.75)";
-    tctx.lineWidth=5;
-    tctx.strokeRect(bx1-1,by1-1,bw+2,bh+2);
-
-    // Glowing green tracking rectangle (red/white color tint when identified)
-    const boxColor = detection.ball_color === "red" ? "#ff5252" : detection.ball_color === "white" ? "#38bdf8" : "#00ff88";
-    tctx.strokeStyle=boxColor;
-    tctx.lineWidth=3;
-    tctx.strokeRect(bx1,by1,bw,bh);
-
-    // Sports broadcast corner brackets
-    const cl=Math.max(6,Math.min(14,Math.min(bw,bh)*0.3));
-    tctx.strokeStyle=boxColor;
-    tctx.lineWidth=4;
-    tctx.beginPath();
-    tctx.moveTo(bx1,by1+cl); tctx.lineTo(bx1,by1); tctx.lineTo(bx1+cl,by1);
-    tctx.moveTo(bx1+bw-cl,by1); tctx.lineTo(bx1+bw,by1); tctx.lineTo(bx1+bw,by1+cl);
-    tctx.moveTo(bx1,by1+bh-cl); tctx.lineTo(bx1,by1+bh); tctx.lineTo(bx1+cl,by1+bh);
-    tctx.moveTo(bx1+bw-cl,by1+bh); tctx.lineTo(bx1+bw,by1+bh); tctx.lineTo(bx1+bw,by1+bh-cl);
-    tctx.stroke();
-
-    // High-visibility label tag with red/white identification
-    const confVal=Math.round((detection.confidence||0)*100);
-    const colorIcon = detection.ball_color === "red" ? "🔴 RED BALL" : detection.ball_color === "white" ? "⚪ WHITE BALL" : "🏏 BALL";
-    const pct=confVal>0?`${colorIcon} ${confVal}%`:colorIcon;
-    tctx.font="bold 12px Inter,sans-serif";
-    const tw=tctx.measureText(pct).width;
-    const tagY=Math.max(18,by1-6);
-    tctx.fillStyle="rgba(0,0,0,0.85)";
-    tctx.fillRect(bx1,tagY-14,tw+10,18);
-    tctx.fillStyle=boxColor;
-    tctx.fillText(pct,bx1+5,tagY-1);
-
-    // Center crosshair & point
-    const cx=ox+bx*scale, cy=oy+by*scale;
-    tctx.beginPath();
-    tctx.arc(cx,cy,4,0,Math.PI*2);
-    tctx.fillStyle="#ef4444";
-    tctx.fill();
-
-    tctx.strokeStyle="#ffffff";
-    tctx.lineWidth=2;
-    tctx.beginPath();
-    tctx.moveTo(cx-10,cy); tctx.lineTo(cx+10,cy);
-    tctx.moveTo(cx,cy-10); tctx.lineTo(cx,cy+10);
-    tctx.stroke();
-    tctx.restore();
+    tctx.strokeStyle = "#00ff00";
+    tctx.lineWidth = 2;
+    tctx.strokeRect(cxp - bw/2, cyp - bh/2, bw, bh);
   }
   window.addEventListener("resize",drawTracking);
 
