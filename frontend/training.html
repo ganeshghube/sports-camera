@@ -26,10 +26,13 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
 .step.done{color:var(--green);}
 
 /* PANELS */
-.panel{display:none;padding:14px;max-width:1100px;margin:auto;}
+.panel{display:none;padding:14px;max-width:1560px;margin:auto;}
 .panel.active{display:block;}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+.grid-capture{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(280px,1fr);gap:14px;align-items:start;}
+.grid-label{display:grid;grid-template-columns:minmax(0,2.4fr) minmax(290px,1fr);gap:14px;align-items:start;}
+@media(max-width:960px){.grid-capture,.grid-label{grid-template-columns:1fr;}}
 @media(max-width:700px){.grid2{grid-template-columns:1fr;}}
 
 /* CARDS */
@@ -63,13 +66,13 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
 .big{font-size:22px;font-weight:800;font-family:'Barlow Condensed',sans-serif;}
 
 /* CAMERA FEED */
-#liveFeed{width:100%;max-height:400px;object-fit:contain;background:#0b0f16;border-radius:6px;display:block;}
+#liveFeed{width:100%;max-height:72vh;min-height:420px;object-fit:contain;background:#0b0f16;border-radius:6px;display:block;}
 .feed-wrap{position:relative;background:#0b0f16;border-radius:6px;overflow:hidden;}
 .feed-overlay{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);
   display:flex;gap:8px;align-items:center;}
 
 /* FRAME GRID */
-.frame-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:10px;}
+.frame-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(115px,1fr));gap:8px;margin-top:10px;}
 .thumb{position:relative;border-radius:6px;overflow:hidden;border:2px solid var(--border);cursor:pointer;transition:.12s;}
 .thumb:hover{border-color:var(--navy);}
 .thumb.labeled{border-color:var(--green2);}
@@ -85,8 +88,9 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
 @media(hover:none){.thumb .del{display:flex;}}
 
 /* ANNOTATION CANVAS */
-#annoWrap{position:relative;display:inline-block;max-width:100%;cursor:crosshair;}
-#annoCanvas{display:block;max-width:100%;border-radius:6px;}
+#annoViewport{position:relative;width:100%;overflow:auto;max-height:76vh;background:#0b0f16;border-radius:6px;display:flex;justify-content:center;align-items:center;}
+#annoWrap{position:relative;display:inline-block;cursor:crosshair;transform-origin:0 0;}
+#annoCanvas{display:block;width:100%;max-height:74vh;object-fit:contain;border-radius:6px;}
 #annoImg{position:absolute;top:0;left:0;width:100%;height:100%;opacity:0;pointer-events:none;}
 
 /* PROGRESS */
@@ -125,7 +129,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
 </div>
 
 <!-- Continuous Auto-Train Banner -->
-<div class="card" style="margin: 14px auto 0; max-width: 1100px; border-left: 4px solid var(--navy); background: #fff;">
+<div class="card" style="margin: 14px auto 0; max-width: 1560px; border-left: 4px solid var(--navy); background: #fff;">
   <div class="card-bd row" style="justify-content: space-between; gap: 14px;">
     <div>
       <div style="font-size: 15px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
@@ -179,13 +183,16 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     </div>
   </div>
 
-  <div class="grid2">
+  <div class="grid-capture">
     <div class="card">
-      <div class="card-hd">Live Camera Feed</div>
+      <div class="card-hd">
+        <span>Live Camera Feed</span>
+        <button class="btn" style="padding:4px 10px;font-size:11px" onclick="captureFrame()">📸 Quick Capture</button>
+      </div>
       <div class="card-bd" style="padding:0">
         <div class="feed-wrap">
           <img id="liveFeed" src="/api/camera/mjpeg" alt="Camera feed"
-               onerror="this.src='';this.style.minHeight='200px'">
+               onerror="this.src='';this.style.minHeight='320px'">
           <div class="feed-overlay">
             <span class="badge" id="feedStatus" style="background:rgba(0,0,0,.6);color:#fff">Loading…</span>
           </div>
@@ -200,7 +207,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     <div class="card">
       <div class="card-hd">Recent Captures <span id="recentCount" style="font-size:10px;opacity:.7"></span></div>
       <div class="card-bd">
-        <div id="recentGrid" class="frame-grid" style="max-height:340px;overflow-y:auto"></div>
+        <div id="recentGrid" class="frame-grid" style="max-height:64vh;overflow-y:auto"></div>
         <div id="recentEmpty" class="hint" style="padding:20px 0;text-align:center">
           No frames captured yet.<br>Start your camera and click Capture Frame.
         </div>
@@ -227,7 +234,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
   <div class="row" style="margin-bottom:10px">
     <div>
       <div style="font-size:18px;font-weight:800">🏷️ Step 2 — Label the Ball</div>
-      <div class="hint" style="margin-top:3px">Draw a box around the ball in each frame. Click and drag on the image.</div>
+      <div class="hint" style="margin-top:3px">Draw a box around the ball in each frame. Click and drag on the image, or use Zoom to inspect tiny balls.</div>
     </div>
     <div style="margin-left:auto" class="row">
       <span class="badge ok" id="labelProgress">0 labeled</span>
@@ -237,12 +244,13 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     </div>
   </div>
 
-  <div class="grid2">
+  <div class="grid-label">
     <!-- Annotation tool -->
     <div class="card">
       <div class="card-hd">
         <span id="annoTitle">Select a frame →</span>
         <div class="row" style="gap:6px">
+          <button class="btn" id="annoZoomBtn" onclick="cycleAnnoZoom()" title="Zoom in on frame to spot small balls (or scroll wheel on image)">🔍 Zoom: 1.0x</button>
           <button class="btn" id="autoBoxOneBtn" onclick="autoLabelCurrent()" title="Auto-detect ball on this frame">🤖 Auto-Box</button>
           <button class="btn" id="approveOneBtn" onclick="approveCurrent()" title="Approve (or restore rejected) label" disabled style="border-color:var(--green);color:var(--green)">👍 Approve</button>
           <button class="btn" id="rejectOneBtn" onclick="rejectCurrent()" title="Reject label (undo anytime)" disabled style="border-color:var(--red);color:var(--red)">👎 Reject</button>
@@ -252,8 +260,10 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
         </div>
       </div>
       <div class="card-bd" style="padding:10px;text-align:center">
-        <div id="annoWrap">
-          <canvas id="annoCanvas" width="640" height="360"></canvas>
+        <div id="annoViewport">
+          <div id="annoWrap">
+            <canvas id="annoCanvas" width="1280" height="720"></canvas>
+          </div>
         </div>
         <div class="hint" style="margin-top:8px" id="annoHint">Select a frame from the list to annotate</div>
 
@@ -263,7 +273,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
           <span id="framePos" class="hint">— / —</span>
           <button class="btn" id="nextBtn" onclick="navFrame(1)">Next →</button>
         </div>
-        <div class="hint" style="margin-top:6px">Shortcuts: <b>S / Enter</b> Save Ball · <b>N</b> No Ball · <b>A</b> Approve · <b>R</b> Reject · <b>← / →</b> Prev / Next</div>
+        <div class="hint" style="margin-top:6px">Shortcuts: <b>S / Enter</b> Save Ball · <b>N</b> No Ball · <b>A</b> Approve · <b>R</b> Reject · <b>Z / Wheel</b> Zoom · <b>← / →</b> Prev / Next</div>
       </div>
     </div>
 
@@ -283,7 +293,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
           <button class="btn" onclick="clearAutoFrames()" style="color:#dc2626">🗑️ Clear Auto</button>
           <button class="btn" onclick="clearAllFrames()" style="color:#991b1b">🗑️ Clear All</button>
         </div>
-        <div id="labelGrid" class="frame-grid" style="max-height:420px;overflow-y:auto"></div>
+        <div id="labelGrid" class="frame-grid" style="max-height:68vh;overflow-y:auto"></div>
       </div>
     </div>
   </div>
@@ -464,11 +474,55 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
   let startX = 0, startY = 0;
   let currentBox  = null;    // {x,y,w,h} in canvas pixels
   let trainPollTimer = null;
+  let annoZoom = 1.0;
 
   const canvas = document.getElementById('annoCanvas');
   const ctx    = canvas.getContext('2d');
+  const annoViewport = document.getElementById('annoViewport');
+  const annoWrap = document.getElementById('annoWrap');
   let annoImg  = new Image();
-  let imgW = 640, imgH = 360;
+  let imgW = 1280, imgH = 720;
+
+  // ── Annotation Zoom Helper ─────────────────────────────────────────────────
+  function applyAnnoZoom(z, focusNormX = 0.5, focusNormY = 0.5) {
+    annoZoom = Math.max(1.0, Math.min(4.0, z));
+    const btn = document.getElementById('annoZoomBtn');
+    if (btn) btn.textContent = `🔍 Zoom: ${annoZoom.toFixed(1)}x`;
+    if (annoZoom <= 1.01) {
+      annoWrap.style.width = '100%';
+      annoWrap.style.maxWidth = '100%';
+      canvas.style.maxHeight = '74vh';
+    } else {
+      annoWrap.style.width = `${Math.round(annoZoom * 100)}%`;
+      annoWrap.style.maxWidth = 'none';
+      canvas.style.maxHeight = 'none';
+      requestAnimationFrame(() => {
+        if (!annoViewport) return;
+        annoViewport.scrollLeft = Math.max(0, annoWrap.offsetWidth * focusNormX - annoViewport.clientWidth / 2);
+        annoViewport.scrollTop  = Math.max(0, annoWrap.offsetHeight * focusNormY - annoViewport.clientHeight / 2);
+      });
+    }
+  }
+
+  window.cycleAnnoZoom = () => {
+    const levels = [1.0, 2.0, 3.0, 4.0];
+    const next = levels.find(l => l > annoZoom + 0.05) || 1.0;
+    const fx = currentBox && imgW ? (currentBox.x + currentBox.w / 2) / imgW : 0.5;
+    const fy = currentBox && imgH ? (currentBox.y + currentBox.h / 2) / imgH : 0.5;
+    applyAnnoZoom(next, fx, fy);
+  };
+
+  if (annoViewport) {
+    annoViewport.addEventListener('wheel', (e) => {
+      if (!currentFrame) return;
+      e.preventDefault();
+      const r = canvas.getBoundingClientRect();
+      const fx = r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0.5;
+      const fy = r.height > 0 ? Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) : 0.5;
+      const step = e.deltaY < 0 ? 0.5 : -0.5;
+      applyAnnoZoom(annoZoom + step, fx, fy);
+    }, { passive: false });
+  }
 
   // ── Step navigation ────────────────────────────────────────────────────────
   window.gotoStep = (n) => {
@@ -697,7 +751,10 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
       } catch(e) {}
 
       redraw();
-      document.getElementById('annoHint').textContent = 'Draw a box around the cricket ball (click & drag)';
+      const fx = currentBox && imgW ? (currentBox.x + currentBox.w / 2) / imgW : 0.5;
+      const fy = currentBox && imgH ? (currentBox.y + currentBox.h / 2) / imgH : 0.5;
+      applyAnnoZoom(annoZoom, fx, fy);
+      document.getElementById('annoHint').textContent = `Resolution: ${imgW}×${imgH} — Draw a box around the cricket ball (click & drag, or scroll wheel to zoom)`;
     };
   };
 
@@ -739,7 +796,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     return [(cx - r.left) * sx, (cy - r.top) * sy];
   }
 
-  canvas.addEventListener('mousedown',  e => { if (!currentFrame) return; isDrawing=true; [startX,startY]=canvasXY(e); currentBox=null; });
+  canvas.addEventListener('mousedown',  e => { if (!currentFrame || e.button !== 0) return; isDrawing=true; [startX,startY]=canvasXY(e); currentBox=null; });
   canvas.addEventListener('mousemove',  e => {
     if (!isDrawing) return;
     const [x,y] = canvasXY(e);
@@ -945,6 +1002,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); saveLabel(false); }
     else if (e.key === 'a' || e.key === 'A') { e.preventDefault(); approveCurrent(); }
     else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); rejectCurrent(); }
+    else if (e.key === 'z' || e.key === 'Z') { e.preventDefault(); cycleAnnoZoom(); }
   });
 
   window.clearBox = () => { currentBox = null; redraw(); };

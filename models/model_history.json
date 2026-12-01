@@ -1,5 +1,33 @@
 [
   {
+    "timestamp": "2026-12-01 20:46:17",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 26
+  },
+  {
+    "timestamp": "2026-12-01 19:49:25",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 24
+  },
+  {
+    "timestamp": "2026-12-01 19:42:28",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 24
+  },
+  {
+    "timestamp": "2026-12-01 19:22:33",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
     "timestamp": "2026-12-01 18:35:03",
     "model_file": "uploaded:CBDbest.pt",
     "mAP50": null,

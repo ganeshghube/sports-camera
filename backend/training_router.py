@@ -2,12 +2,12 @@
 Training router — UI-driven and continuous ball-tracking model improvement.
 
 Features:
-  - Frame capture, manual annotation, dataset building, YOLO fine-tuning & OpenVINO export
-  - Continuous active learning: automatically harvests diverse frames and auto-labels them
+- Frame capture, manual annotation, dataset building, YOLO fine-tuning & OpenVINO export
+- Continuous active learning: automatically harvests diverse frames and auto-labels them
     during live camera usage (high-confidence ball frames + background negative frames)
-  - Cumulative training: preserves all historical training samples across matches so the
+- Cumulative training: preserves all historical training samples across matches so the
     model never forgets previous capabilities
-  - Safety & quality preservation: starts fine-tuning from models/best.pt with frozen
+- Safety & quality preservation: starts fine-tuning from models/best.pt with frozen
     backbone layers, archives timestamped backups, and hot-reloads the active AI tracker
     process via WebSocket with zero camera downtime.
 
@@ -100,6 +100,7 @@ def _mark_approved(names: list[str] | set[str]):
                 changed = True
         if changed:
             _save_review_set(s)
+
 
 _auto_state: dict = {
     "enabled": True,
@@ -308,6 +309,42 @@ def _validate_candidate_model(candidate_pt: Path, candidate_metrics: dict | None
     return True, comparison, "Candidate validated against active model without regression."
 
 
+def _yt_dlp_base_opts() -> dict:
+    """Resilient yt-dlp options avoiding strict combined MP4 format errors."""
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "ignoreerrors": False,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"],
+            }
+        },
+    }
+
+
+def _select_best_video_stream(info: dict) -> str | None:
+    """Pick the best playable video stream URL without requiring muxed audio."""
+    formats = info.get("formats") or []
+    valid_video = [
+        f for f in formats
+        if f.get("url")
+        and f.get("vcodec") not in (None, "none")
+        and (f.get("protocol") or "").startswith(("http", "m3u8"))
+    ]
+    if valid_video:
+        mp4_hd = [
+            f for f in valid_video
+            if f.get("ext") == "mp4" and (f.get("height") or 0) <= 1080
+        ]
+        pool = mp4_hd or valid_video
+        pool.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        return pool[0]["url"]
+
+    return info.get("url")
+
+
 def inspect_youtube_video(url: str) -> dict:
     """Validate YouTube URL accessibility using permitted yt-dlp metadata extraction."""
     raw = str(url or "").strip()
@@ -323,12 +360,10 @@ def inspect_youtube_video(url: str) -> dict:
             "error": "yt-dlp is not installed in this environment. Install with `pip install yt-dlp`, or upload a local cricket video file instead.",
             "missing_dependency": "yt-dlp",
         }
+
     opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
+        **_yt_dlp_base_opts(),
         "skip_download": True,
-        "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -337,14 +372,9 @@ def inspect_youtube_video(url: str) -> dict:
             return {"ok": False, "error": "Unable to read YouTube video metadata."}
         if info.get("is_live"):
             return {"ok": False, "error": "Live YouTube streams cannot be imported as finite training clips; record a clip or use a finished video."}
-        stream_url = info.get("url")
+        stream_url = _select_best_video_stream(info)
         if not stream_url:
-            for fmt in reversed(info.get("formats") or []):
-                if fmt.get("url") and fmt.get("vcodec") not in (None, "none"):
-                    stream_url = fmt["url"]
-                    break
-        if not stream_url:
-            return {"ok": False, "error": "No playable MP4/video stream was exposed for this YouTube video (it may be restricted or DRM-protected)."}
+            return {"ok": False, "error": "No playable video stream was exposed for this YouTube video (it may be restricted or DRM-protected)."}
         return {
             "ok": True,
             "title": str(info.get("title") or "YouTube Cricket Video"),
@@ -1113,15 +1143,32 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
         _log(f"🤖 Auto-labeled {labeled_count}/{len(targets)} frame(s) ({remaining} pending left)")
         return {"checked": len(targets), "labeled": labeled_count, "skipped": skipped_count, "remaining": remaining, "box": first_box}
 
-    def _extract_and_autolabel_video(video_path: str, prefix: str, max_frames: int = 40, include_negatives: bool = True) -> dict:
+    def _extract_and_autolabel_video(
+        video_path: str,
+        prefix: str,
+        max_frames: int = 40,
+        include_negatives: bool = True,
+        start_seconds: float = 0.0,
+    ) -> dict:
         import cv2
         from ai import ball_tracker as bt
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise HTTPException(400, "Could not decode video source.")
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        step = max(1, total // max_frames) if total > max_frames else 1
+        start_offset_frames = 0
+
+        if start_seconds > 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, start_seconds * 1000.0)
+            if fps > 0:
+                start_offset_frames = int(start_seconds * fps)
+
+        remaining_frames = max(0, total - start_offset_frames) if total > 0 else 0
+        step = max(1, remaining_frames // max_frames) if remaining_frames > max_frames else 1
+
         IMAGES_DIR.mkdir(parents=True, exist_ok=True)
         extracted = []
         try:
@@ -1195,37 +1242,57 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
 
     @router.post("/youtube/import")
     async def import_youtube_frames(request: Request, _=auth_dep):
-        """Download permitted YouTube clip, extract sharp frames, and auto-label red/white balls for review."""
+        """Download permitted YouTube clip (fast-forwarded by start_seconds, default 10 min), extract frames, and auto-label."""
         import tempfile
         body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
         url = str(body.get("url") or "").strip()
         max_frames = max(5, min(120, int(body.get("max_frames", 40))))
         include_negatives = bool(body.get("include_negatives", True))
+        # Default 600s (10 minutes) fast-forward; pass start_seconds=0 in payload to start from beginning
+        start_seconds = max(0, int(body.get("start_seconds", 600)))
 
         info = inspect_youtube_video(url)
         if not info.get("ok"):
             raise HTTPException(422 if not info.get("missing_dependency") else 501, info.get("error", "YouTube URL inaccessible"))
-        if info.get("duration", 0) > 1200:
-            raise HTTPException(400, "Please choose a YouTube clip under 20 minutes for training extraction.")
+        duration = info.get("duration", 0)
+        if duration > 14400:
+            raise HTTPException(400, "Please choose a YouTube video under 4 hours for training extraction.")
+        if duration > 0 and start_seconds >= duration:
+            raise HTTPException(400, f"Video duration ({duration}s) is shorter than the {start_seconds}s fast-forward offset.")
 
         import yt_dlp
+        from yt_dlp.utils import download_range_func
+
         tmp_dir = tempfile.mkdtemp(prefix="yt_train_")
         out_tpl = str(Path(tmp_dir) / "clip.%(ext)s")
         try:
+            end_seconds = duration if duration > 0 else (start_seconds + 1200)
             dl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+                **_yt_dlp_base_opts(),
+                "format": "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]/bestvideo/best",
                 "outtmpl": out_tpl,
                 "max_filesize": 400 * 1024 * 1024,
             }
+            # Download only from start_seconds onward (falls back to full download + OpenCV seek if ffmpeg isn't installed)
+            if start_seconds > 0 and shutil.which("ffmpeg"):
+                dl_opts["download_ranges"] = download_range_func(None, [(start_seconds, end_seconds)])
+                dl_opts["force_keyframes_at_cuts"] = True
+                seek_in_cv2 = 0.0
+            else:
+                seek_in_cv2 = float(start_seconds)
+
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
                 ydl.download([info["webpage_url"]])
             downloaded = next((p for p in Path(tmp_dir).iterdir() if p.is_file()), None)
             if not downloaded:
                 raise HTTPException(502, "YouTube clip download produced no file.")
-            stats = _extract_and_autolabel_video(str(downloaded), "yt", max_frames=max_frames, include_negatives=include_negatives)
+            stats = _extract_and_autolabel_video(
+                str(downloaded),
+                "yt",
+                max_frames=max_frames,
+                include_negatives=include_negatives,
+                start_seconds=seek_in_cv2,
+            )
         except HTTPException:
             raise
         except Exception as exc:
@@ -1234,15 +1301,21 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         _log(
-            f"📺 Imported YouTube '{info['title']}': {stats['extracted']} frames, "
-            f"{stats['labeled']} ball labels (red={stats['red']}, white={stats['white']}), "
+            f"📺 Imported YouTube '{info['title']}' (from {start_seconds // 60}m{start_seconds % 60:02d}s): "
+            f"{stats['extracted']} frames, {stats['labeled']} ball labels (red={stats['red']}, white={stats['white']}), "
             f"{stats['negatives']} negative samples queued for review"
         )
-        return {"ok": True, "title": info["title"], **stats}
+        return {"ok": True, "title": info["title"], "start_seconds": start_seconds, **stats}
 
     @router.post("/video/import")
-    async def import_video_frames(request: Request, filename: str = "clip.mp4", max_frames: int = 40, _=auth_dep):
-        """Extract evenly-spaced frames from a cricket video and auto-label them."""
+    async def import_video_frames(
+        request: Request,
+        filename: str = "clip.mp4",
+        max_frames: int = 40,
+        start_seconds: int = 0,
+        _=auth_dep,
+    ):
+        """Extract evenly-spaced frames from a cricket video (optionally fast-forwarded) and auto-label them."""
         import tempfile
         body = await request.body()
         if len(body) < 10_000:
@@ -1251,19 +1324,26 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             raise HTTPException(413, "Video exceeds 400 MB limit.")
 
         max_frames = max(5, min(120, int(max_frames)))
+        start_seconds = max(0, int(start_seconds))
         ext = Path(filename).suffix.lower() or ".mp4"
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=ext)
         os.close(tmp_fd)
         try:
             Path(tmp_path).write_bytes(body)
-            stats = _extract_and_autolabel_video(tmp_path, "vid", max_frames=max_frames, include_negatives=False)
+            stats = _extract_and_autolabel_video(
+                tmp_path,
+                "vid",
+                max_frames=max_frames,
+                include_negatives=False,
+                start_seconds=float(start_seconds),
+            )
         finally:
             try:
                 Path(tmp_path).unlink(missing_ok=True)
             except Exception:
                 pass
 
-        _log(f"🎬 Imported video ({Path(filename).name}): extracted {stats['extracted']} frames, auto-labeled {stats['labeled']}")
+        _log(f"🎬 Imported video ({Path(filename).name}, from {start_seconds}s): extracted {stats['extracted']} frames, auto-labeled {stats['labeled']}")
         return {"extracted": stats["extracted"], "labeled": stats["labeled"], "red": stats["red"], "white": stats["white"], "pending": stats["pending"]}
 
     return router

@@ -97,6 +97,7 @@
     <button class="btn" id="vPauseBtn">⏸ Pause</button>
     <button class="btn" id="vPrevBtn" title="Step back 1 frame">⏮ -1</button>
     <button class="btn" id="vStepBtn" title="Step forward 1 frame">⏭ +1 Frame</button>
+    <button class="btn" id="vFf10Btn" title="Fast forward 10 minutes">⏩ +10 Min</button>
     <span class="hint" id="vFramePos">0 / 0</span>
    </div>
   </div>
@@ -274,6 +275,8 @@
         $("vPauseBtn").textContent = m.video_paused ? "▶ Resume" : "⏸ Pause";
         $("vFramePos").textContent = `${m.video_frame_idx || 0} / ${m.video_total_frames || "?"}`;
         window.__lastVideoFrameIdx = m.video_frame_idx || 0;
+        window.__videoTotalFrames = m.video_total_frames || 0;
+        window.__videoFps = m.video_fps || m.fps || 30;
         window.__videoPaused = !!m.video_paused;
       }
       if (m.test_stats) {
@@ -610,6 +613,14 @@
   $("vPrevBtn").onclick = () => {
     const target = Math.max(0, (window.__lastVideoFrameIdx || 2) - 2);
     ws.send("video_seek", { frame: target });
+  };
+  $("vFf10Btn").onclick = () => {
+    const fps = window.__videoFps || 30;
+    const jumpFrames = Math.round(600 * fps);
+    const maxFrame = window.__videoTotalFrames > 0 ? Math.max(0, window.__videoTotalFrames - 1) : Infinity;
+    const target = Math.min(maxFrame, (window.__lastVideoFrameIdx || 0) + jumpFrames);
+    ws.send("video_seek", { frame: target });
+    show("⏩ Fast-forwarded 10 minutes");
   };
 
   async function poll(){
