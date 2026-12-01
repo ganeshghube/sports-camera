@@ -7,3 +7,4 @@ recordings/
 __pycache__/
 models/*_openvino_model/
 runs/
+models/backup/
