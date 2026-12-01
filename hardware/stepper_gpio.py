@@ -95,3 +95,83 @@ class GpioStepperPanTilt:
         for name in ("ps","pd","ts","td"):
             try:getattr(self,name).close()
             except Exception:pass
+
+
+class ULN2003PanTilt:
+    """Optional single-axis/pan ULN2003 4-wire stepper driver (IN1..IN4)."""
+
+    _SEQ = (
+        (1, 0, 0, 0), (1, 1, 0, 0), (0, 1, 0, 0), (0, 1, 1, 0),
+        (0, 0, 1, 0), (0, 0, 1, 1), (0, 0, 0, 1), (1, 0, 0, 1),
+    )
+
+    def __init__(self, in1=17, in2=27, in3=22, in4=23, max_pan_sps=250, log=print):
+        self.log = log
+        self.max_pan_sps = int(max_pan_sps)
+        self.pan = 0
+        self.pos_pan = 0
+        self.home_pan = 0
+        self._step_idx = 0
+        self.running = True
+        self._lock = threading.Lock()
+        self._pins = []
+        try:
+            from gpiozero import DigitalOutputDevice
+            self._pins = [DigitalOutputDevice(int(p)) for p in (in1, in2, in3, in4)]
+            self.log("ULN2003 stepper pan controller connected")
+        except Exception as exc:
+            self.log(f"ULN2003 GPIO motor controller unavailable: {exc}")
+            self._pins = []
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="uln2003-stepper")
+        self._thread.start()
+
+    def send(self, pan, _tilt=0):
+        with self._lock:
+            self.pan = max(-self.max_pan_sps, min(self.max_pan_sps, int(pan)))
+
+    def _loop(self):
+        next_step = time.perf_counter()
+        while self.running:
+            now = time.perf_counter()
+            with self._lock:
+                pan = self.pan
+            if self._pins and pan:
+                interval = 1.0 / max(1, abs(pan))
+                if now >= next_step:
+                    self._step_idx = (self._step_idx + (1 if pan > 0 else -1)) % len(self._SEQ)
+                    for pin, val in zip(self._pins, self._SEQ[self._step_idx]):
+                        pin.value = val
+                    with self._lock:
+                        self.pos_pan += (1 if pan > 0 else -1)
+                    next_step = now + interval
+            time.sleep(0.001)
+
+    def return_to_home(self):
+        with self._lock:
+            err = self.pos_pan - self.home_pan
+            if abs(err) < 6:
+                self.pan = 0
+                return True
+            self.pan = -int(max(-self.max_pan_sps, min(self.max_pan_sps, err * 2.5)))
+            return False
+
+    def set_home(self):
+        with self._lock:
+            self.pos_pan = 0
+            self.home_pan = 0
+            self.pan = 0
+
+    def stop(self):
+        self.send(0, 0)
+
+    def close(self):
+        self.running = False
+        try:
+            self.stop()
+        except Exception:
+            pass
+        for p in self._pins:
+            try:
+                p.close()
+            except Exception:
+                pass

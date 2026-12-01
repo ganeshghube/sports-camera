@@ -90,7 +90,7 @@ def main():
     if video_path.is_dir():
         for ext in VIDEO_EXTS:
             videos.extend(video_path.rglob(f"*{ext}"))
-        videos.extend(video_path.rglob("*" + ext.upper()) for ext in VIDEO_EXTS)
+            videos.extend(video_path.rglob(f"*{ext.upper()}"))
         videos = sorted(set(videos))
     elif video_path.is_file():
         videos = [video_path]

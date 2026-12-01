@@ -28,10 +28,10 @@ IS_ANDROID = (
 )
 
 if IS_ANDROID:
-    CORE_IMPORTS = ("fastapi", "uvicorn", "httpx", "dotenv", "psutil", "websocket")
+    CORE_IMPORTS = ("fastapi", "uvicorn", "httpx", "dotenv", "psutil", "websocket", "yt_dlp")
     AI_IMPORTS = ("cv2", "numpy", "ultralytics", "serial")
 else:
-    CORE_IMPORTS = ("fastapi", "uvicorn", "httpx", "dotenv", "playwright", "psutil", "websocket")
+    CORE_IMPORTS = ("fastapi", "uvicorn", "httpx", "dotenv", "playwright", "psutil", "websocket", "yt_dlp")
     AI_IMPORTS = ("cv2", "numpy", "ultralytics", "serial")
 
 ROOT = Path(__file__).resolve().parent

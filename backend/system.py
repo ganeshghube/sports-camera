@@ -198,6 +198,7 @@ class SystemManager:
                         continue
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     if dst.exists():
+                        (backup / rel).parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(dst, backup / rel)
                     shutil.copy2(src, dst)
             finally:

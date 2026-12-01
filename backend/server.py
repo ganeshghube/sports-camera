@@ -223,6 +223,7 @@ system_manager = SystemManager(ROOT, store, log)
 
 @app.on_event("startup")
 async def _install_windows_asyncio_filter():
+    tr.loop = asyncio.get_running_loop()
     if os.name != "nt":
         return
     loop = asyncio.get_running_loop()
@@ -377,6 +378,7 @@ async def ws_db(ws: WebSocket):
 class Tracking:
     def __init__(self):
         self.tracker = None
+        self.loop = None
         self.uis = set()
         self.frame_uis = set()
         self.status = {
@@ -500,6 +502,13 @@ def _discover_cameras(probe=False):
     else:
         for path in sorted(_glob.glob("/dev/video*")):
             found.append({"type": "usb", "device": path, "name": path})
+    # Check local Android IP Webcam loopback (non-blocking 0.25s socket check).
+    try:
+        import socket as _socket
+        with _socket.create_connection(("127.0.0.1", 8080), timeout=0.25):
+            found.append({"type": "android", "device": "http://127.0.0.1:8080/video", "name": "Android Phone Camera (IP Webcam :8080)"})
+    except Exception:
+        pass
     # A configured RTSP/Wi-Fi source is also shown without opening it here.
     try:
         from urllib.parse import urlparse
@@ -589,7 +598,7 @@ async def ws_tracker_ui(ws: WebSocket):
                 tr.frame_uis.add(ws)
                 continue
             cmd = msg.get("command")
-            if cmd in ("start_tracking", "stop_tracking", "start_camera", "stop_camera", "restart_camera", "reload_model", "reload_config", "enable_auto_zoom", "disable_auto_zoom", "set_pitch_home", "return_pitch_home"):
+            if cmd in ("start_tracking", "stop_tracking", "start_camera", "stop_camera", "restart_camera", "reload_model", "reload_config", "enable_auto_zoom", "disable_auto_zoom", "set_pitch_home", "return_pitch_home", "video_pause", "video_resume", "video_step", "video_seek"):
                 if not store.session_user(ws.cookies.get(COOKIE)):
                     await ws.send_json({"type": "error", "error": "Not authenticated"})
                     continue
@@ -603,7 +612,10 @@ async def ws_tracker_ui(ws: WebSocket):
                     await ws.send_json({"type": "error", "error": "AI tracker not running"})
                     continue
                 try:
-                    await tr.tracker.send_json({"command": cmd})
+                    payload = {"command": cmd}
+                    if "frame" in msg:
+                        payload["frame"] = msg["frame"]
+                    await tr.tracker.send_json(payload)
                 except Exception as exc:
                     await ws.send_json({"type": "error", "error": f"Command failed: {exc}"})
     except (WebSocketDisconnect, Exception):
@@ -709,7 +721,7 @@ try:
     from backend import training_router as _tr  # noqa: E402
 except ImportError:
     import training_router as _tr  # noqa: E402
-app.include_router(_tr.build_router(Depends(require_user), frame_getter=_frame_getter, camera_control=_send_tracker_command, store=store, tracker_holder=tr))
+app.include_router(_tr.build_router(Depends(require_user), frame_getter=_frame_getter, camera_control=_send_tracker_command, store=store, tracker_holder=tr, loop_getter=lambda: getattr(tr, "loop", None)))
 import atexit  # noqa: E402
 atexit.register(stream_router.cleanup)   # never leave ffmpeg processes running
 

@@ -1,14 +1,15 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if defined VIRTUAL_ENV if exist "%VIRTUAL_ENV%\Scripts\python.exe" (
-  "%VIRTUAL_ENV%\Scripts\python.exe" run.py
-  exit /b %ERRORLEVEL%
-)
 if not exist ".venv\Scripts\python.exe" (
-  echo Virtual environment not found.
-  echo Run: bash tools/setup_gitbash.sh
-  pause
-  exit /b 1
+  echo Creating project virtual environment ^(.venv^)...
+  where py >nul 2>nul && (py -3 -m venv .venv) || (python -m venv .venv)
+  if errorlevel 1 (
+    echo Virtual environment creation failed.
+    pause
+    exit /b 1
+  )
 )
+set "VIRTUAL_ENV=%CD%\.venv"
+set "PATH=%CD%\.venv\Scripts;%PATH%"
 ".venv\Scripts\python.exe" run.py

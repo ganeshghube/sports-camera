@@ -31,6 +31,7 @@ Endpoints:
 from __future__ import annotations
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -147,16 +148,21 @@ def _capture_bytes(uploaded: bytes, frame_getter):
     return body
 
 
-def _notify_tracker(camera_control):
+def _notify_tracker(camera_control, loop_getter=None):
     """Notify the active AI tracker to reload models without restarting the process."""
     if camera_control:
         try:
             import inspect
             if inspect.iscoroutinefunction(camera_control):
-                try:
-                    loop = asyncio.get_running_loop()
+                loop = loop_getter() if loop_getter else None
+                if loop is None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                if loop is not None and loop.is_running():
                     asyncio.run_coroutine_threadsafe(camera_control("reload_model"), loop)
-                except RuntimeError:
+                else:
                     asyncio.run(camera_control("reload_model"))
             else:
                 camera_control("reload_model")
@@ -189,7 +195,171 @@ def _record_model_history(model_path, metrics):
         _log(f"History record note: {exc}")
 
 
-def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, tracker_holder=None) -> APIRouter:
+def _model_eval_snapshot(model_path: Path, sample_limit: int = 24) -> dict:
+    """Evaluate a YOLO model on labeled/negative frames using the shared detector logic."""
+    try:
+        import cv2
+        from ai import ball_tracker as bt
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    val_imgs_dir = DATASET_DIR / "images" / "val"
+    val_lbls_dir = DATASET_DIR / "labels" / "val"
+    if val_imgs_dir.exists() and any(val_imgs_dir.glob("*.jpg")):
+        img_dir, lbl_dir = val_imgs_dir, val_lbls_dir
+    else:
+        img_dir, lbl_dir = IMAGES_DIR, LABELS_DIR
+
+    imgs = sorted(p for p in img_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp")) if img_dir.exists() else []
+    imgs = imgs[:sample_limit]
+    if not imgs:
+        return {"ok": True, "frames": 0, "pos_recall": None, "fp_rate": None, "mean_ms": None}
+
+    det = bt.Detector()
+    if not det.load(str(model_path)):
+        return {"ok": False, "error": det.error or "Failed to load model"}
+
+    pos_total = pos_hits = neg_total = neg_fp = 0
+    latencies = []
+    for p in imgs:
+        frame = cv2.imread(str(p))
+        if frame is None:
+            continue
+        h, w = frame.shape[:2]
+        lbl = lbl_dir / f"{p.stem}.txt"
+        gt = []
+        if lbl.exists():
+            for ln in lbl.read_text(encoding="utf-8").splitlines():
+                ps = ln.split()
+                if len(ps) == 5:
+                    _, cx, cy, bw, bh = [float(v) for v in ps]
+                    gt.append(((cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h))
+        t0 = time.perf_counter()
+        dets = det.detect(frame)
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+        ball = bt.select_best_ball(dets, w, h, frame=frame)
+        if ball is not None and ball.get("confidence", 0.0) < 0.25:
+            ball = None
+        if gt:
+            pos_total += 1
+            if ball is not None:
+                bx, by = ball["x"], ball["y"]
+                if any(g[0] - 25 <= bx <= g[2] + 25 and g[1] - 25 <= by <= g[3] + 25 for g in gt):
+                    pos_hits += 1
+        else:
+            neg_total += 1
+            if ball is not None:
+                neg_fp += 1
+
+    return {
+        "ok": True,
+        "frames": len(latencies),
+        "pos_total": pos_total,
+        "pos_hits": pos_hits,
+        "pos_recall": round(pos_hits / pos_total, 4) if pos_total else None,
+        "neg_total": neg_total,
+        "neg_fp": neg_fp,
+        "fp_rate": round(neg_fp / neg_total, 4) if neg_total else 0.0,
+        "mean_ms": round(sum(latencies) / max(1, len(latencies)), 2),
+    }
+
+
+def _validate_candidate_model(candidate_pt: Path, candidate_metrics: dict | None = None) -> tuple[bool, dict, str]:
+    """Compare a newly trained candidate model against the currently deployed models/best.pt."""
+    active_pt = MODELS_DIR / "best.pt"
+    cand_eval = _model_eval_snapshot(candidate_pt)
+    if not cand_eval.get("ok"):
+        return False, {"candidate": cand_eval}, f"Candidate model failed to load: {cand_eval.get('error')}"
+
+    if not active_pt.exists():
+        return True, {"candidate": cand_eval, "active": None}, "No existing model deployed; candidate approved."
+
+    active_eval = _model_eval_snapshot(active_pt)
+    comparison = {"candidate": cand_eval, "active": active_eval, "candidate_metrics": candidate_metrics or {}}
+
+    # 1. Check historical mAP50 regression if previous deployed mAP50 is recorded
+    new_m50 = (candidate_metrics or {}).get("mAP50")
+    history_file = MODELS_DIR / "model_history.json"
+    prev_m50 = None
+    if history_file.exists():
+        try:
+            hist = json.loads(history_file.read_text(encoding="utf-8")) or []
+            for h in hist:
+                if h.get("mAP50") is not None:
+                    prev_m50 = float(h["mAP50"])
+                    break
+        except Exception:
+            pass
+    if new_m50 is not None and prev_m50 is not None and float(new_m50) < prev_m50 - 0.06:
+        return False, comparison, f"Validation mAP50 dropped ({new_m50:.3f} < previous {prev_m50:.3f} - 0.06)"
+
+    # 2. Check frame-level positive recall & false-positive rate against active model
+    if active_eval.get("ok") and active_eval.get("pos_recall") is not None and cand_eval.get("pos_recall") is not None:
+        if cand_eval["pos_recall"] + 0.10 < active_eval["pos_recall"]:
+            return False, comparison, (
+                f"Candidate recall ({cand_eval['pos_recall']:.2%}) dropped >10% below active ({active_eval['pos_recall']:.2%})"
+            )
+    if active_eval.get("ok") and active_eval.get("fp_rate") is not None and cand_eval.get("fp_rate") is not None:
+        if cand_eval["fp_rate"] > active_eval["fp_rate"] + 0.15:
+            return False, comparison, (
+                f"Candidate false-positive rate ({cand_eval['fp_rate']:.2%}) spiked above active ({active_eval['fp_rate']:.2%})"
+            )
+
+    return True, comparison, "Candidate validated against active model without regression."
+
+
+def inspect_youtube_video(url: str) -> dict:
+    """Validate YouTube URL accessibility using permitted yt-dlp metadata extraction."""
+    raw = str(url or "").strip()
+    if not raw or not any(h in raw.lower() for h in ("youtube.com/", "youtu.be/")):
+        return {"ok": False, "error": "Enter a valid YouTube URL (youtube.com or youtu.be)."}
+    import importlib
+    importlib.invalidate_caches()
+    try:
+        import yt_dlp
+    except ImportError:
+        return {
+            "ok": False,
+            "error": "yt-dlp is not installed in this environment. Install with `pip install yt-dlp`, or upload a local cricket video file instead.",
+            "missing_dependency": "yt-dlp",
+        }
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(raw, download=False)
+        if not info:
+            return {"ok": False, "error": "Unable to read YouTube video metadata."}
+        if info.get("is_live"):
+            return {"ok": False, "error": "Live YouTube streams cannot be imported as finite training clips; record a clip or use a finished video."}
+        stream_url = info.get("url")
+        if not stream_url:
+            for fmt in reversed(info.get("formats") or []):
+                if fmt.get("url") and fmt.get("vcodec") not in (None, "none"):
+                    stream_url = fmt["url"]
+                    break
+        if not stream_url:
+            return {"ok": False, "error": "No playable MP4/video stream was exposed for this YouTube video (it may be restricted or DRM-protected)."}
+        return {
+            "ok": True,
+            "title": str(info.get("title") or "YouTube Cricket Video"),
+            "duration": int(info.get("duration") or 0),
+            "stream_url": stream_url,
+            "webpage_url": str(info.get("webpage_url") or raw),
+        }
+    except Exception as exc:
+        msg = str(exc)
+        if any(k in msg.lower() for k in ("private", "sign in", "drm", "unavailable", "age", "copyright", "blocked")):
+            return {"ok": False, "error": f"YouTube video is restricted or unavailable: {msg[:240]}"}
+        return {"ok": False, "error": f"YouTube access failed: {msg[:240]}"}
+
+
+def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, tracker_holder=None, loop_getter=None) -> APIRouter:
     global _harvester_started
     router = APIRouter(prefix="/api/training")
 
@@ -390,23 +560,32 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
                         _log(f"   Validation mAP50 = {m.get('mAP50', '?')}   mAP50-95 = {m.get('mAP50_95', '?')}")
 
                     if auto_deploy:
-                        _log("🚀 Auto-deploying new weights to models/best.pt...")
-                        _state["phase"] = "deploying"
-                        dep = subprocess.run(
-                            [python, str(ROOT / "tools/train/5_export_and_deploy.py"),
-                             "--model", str(best)],
-                            capture_output=True, text=True, encoding="utf-8", cwd=str(ROOT)
-                        )
-                        _log(dep.stdout, dep.stderr)
-                        if dep.returncode == 0:
-                            _state["phase"] = "deployed"
-                            _state["progress"] = 100
-                            _notify_tracker(camera_control)
-                            _record_model_history(best, _state.get("metrics", {}))
-                            _log("🎉 New model deployed and hot-reloaded into live camera feed!")
+                        _log("🔍 Validating newly trained model against active models/best.pt...")
+                        _state["phase"] = "validating"
+                        ok_val, val_report, val_reason = _validate_candidate_model(best, _state.get("metrics", {}))
+                        _state["validation"] = val_report
+                        _log(f"   Validation result: {val_reason}")
+                        if not ok_val:
+                            _state["phase"] = "deploy blocked (model protected)"
+                            _log("🛡️ Existing models/best.pt preserved; candidate not auto-deployed.")
                         else:
-                            _state["phase"] = "deploy failed"
-                            _log("⚠️ Model deploy failed, but trained weights are saved in runs/")
+                            _log("🚀 Auto-deploying validated weights to models/best.pt...")
+                            _state["phase"] = "deploying"
+                            dep = subprocess.run(
+                                [python, str(ROOT / "tools/train/5_export_and_deploy.py"),
+                                 "--model", str(best)],
+                                capture_output=True, text=True, encoding="utf-8", cwd=str(ROOT)
+                            )
+                            _log(dep.stdout, dep.stderr)
+                            if dep.returncode == 0:
+                                _state["phase"] = "deployed"
+                                _state["progress"] = 100
+                                _notify_tracker(camera_control, loop_getter)
+                                _record_model_history(best, _state.get("metrics", {}))
+                                _log("🎉 New model deployed and hot-reloaded into live camera feed!")
+                            else:
+                                _state["phase"] = "deploy failed"
+                                _log("⚠️ Model deploy failed, but trained weights are saved in runs/")
                     else:
                         _log("Click 'Deploy Model' to activate it.")
                 else:
@@ -618,7 +797,7 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
 
     # ── deploy model ──────────────────────────────────────────────────────────
     @router.post("/deploy")
-    def deploy(_=auth_dep):
+    def deploy(force: bool = False, _=auth_dep):
         best = _state.get("best_model")
         if not best or not Path(best).exists():
             # Fallback: find the newest trained best.pt on disk (survives app restarts)
@@ -634,6 +813,12 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
         if not best or not Path(best).exists():
             raise HTTPException(400, "No trained model ready. Run training first.")
 
+        ok_val, val_report, val_reason = _validate_candidate_model(Path(best), _state.get("metrics", {}))
+        _state["validation"] = val_report
+        _log(f"Validation check: {val_reason}")
+        if not ok_val and not force:
+            raise HTTPException(409, f"Model protection blocked deploy: {val_reason}. Pass force=true to override.")
+
         _log("Deploying trained model to models/best.pt...")
         r = subprocess.run(
             [sys.executable, str(ROOT / "tools/train/5_export_and_deploy.py"),
@@ -645,19 +830,21 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             raise HTTPException(500, f"Deploy failed: {r.stderr or r.stdout}")
         _state["phase"] = "deployed"
 
-        _notify_tracker(camera_control)
+        _notify_tracker(camera_control, loop_getter)
         _record_model_history(best, _state.get("metrics", {}))
         return {
             "deployed": True,
             "hot_reloaded": True,
             "model": best,
+            "validation": val_report,
+            "validation_reason": val_reason,
             "log": (r.stdout or "") + ("\n" + r.stderr if r.stderr else "")
         }
 
     @router.post("/reload-model")
     def reload_model(_=auth_dep):
         """Hot-reload the active AI model into the live ball tracker."""
-        _notify_tracker(camera_control)
+        _notify_tracker(camera_control, loop_getter)
         return {"ok": True, "reloaded": True, "model": str(ROOT / "models" / "best.pt")}
 
     # ── Continuous Auto-Training Endpoints ─────────────────────────────────────
@@ -744,7 +931,7 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             if dst_ov.exists():
                 shutil.rmtree(dst_ov)
             shutil.copytree(src_ov, dst_ov)
-        _notify_tracker(camera_control)
+        _notify_tracker(camera_control, loop_getter)
         _log(f"⏪ Rolled back model to backup {stamp} and hot-reloaded into AI tracker!")
         return {"rolled_back": True, "stamp": stamp}
 
@@ -819,7 +1006,7 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
         tmp_pt.write_bytes(body)
         shutil.move(str(tmp_pt), str(dst_pt))
 
-        _notify_tracker(camera_control)
+        _notify_tracker(camera_control, loop_getter)
         _record_model_history(f"uploaded:{Path(filename).name}", {})
         _log(f"⬆️ Uploaded & activated custom model ({Path(filename).name}, {len(body) // (1024 * 1024)} MB)")
         return {"uploaded": True, "filename": Path(filename).name, "bytes": len(body)}
@@ -926,11 +1113,137 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
         _log(f"🤖 Auto-labeled {labeled_count}/{len(targets)} frame(s) ({remaining} pending left)")
         return {"checked": len(targets), "labeled": labeled_count, "skipped": skipped_count, "remaining": remaining, "box": first_box}
 
+    def _extract_and_autolabel_video(video_path: str, prefix: str, max_frames: int = 40, include_negatives: bool = True) -> dict:
+        import cv2
+        from ai import ball_tracker as bt
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise HTTPException(400, "Could not decode video source.")
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        step = max(1, total // max_frames) if total > max_frames else 1
+        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        extracted = []
+        try:
+            idx = 0
+            while len(extracted) < max_frames:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if idx % step == 0:
+                    name = f"{prefix}_{int(time.time() * 1000)}_{len(extracted):03d}.jpg"
+                    out_p = IMAGES_DIR / name
+                    okj, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                    if okj:
+                        out_p.write_bytes(jpg.tobytes())
+                        extracted.append(out_p)
+                idx += 1
+        finally:
+            cap.release()
+
+        labeled_count = 0
+        red_count = 0
+        white_count = 0
+        neg_count = 0
+        model_path = MODELS_DIR / "best.pt"
+        if extracted and model_path.exists():
+            det = bt.Detector()
+            if det.load(str(model_path)):
+                for img_path in extracted:
+                    frame = cv2.imread(str(img_path))
+                    if frame is None:
+                        continue
+                    ih, iw = frame.shape[:2]
+                    dets = det.detect(frame)
+                    ball = bt.select_best_ball(dets, iw, ih, frame=frame)
+                    if ball is not None and ball.get("confidence", 0.0) >= 0.28:
+                        x1, y1, x2, y2 = ball["box"]
+                        bw = max(0.002, min(0.999, abs(x2 - x1) / max(1, iw)))
+                        bh = max(0.002, min(0.999, abs(y2 - y1) / max(1, ih)))
+                        cx = max(0.001, min(0.999, ((x1 + x2) / 2.0) / max(1, iw)))
+                        cy = max(0.001, min(0.999, ((y1 + y2) / 2.0) / max(1, ih)))
+                        (LABELS_DIR / f"{img_path.stem}.txt").write_text(
+                            f"0 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n", encoding="utf-8"
+                        )
+                        _mark_needs_review([img_path.name])
+                        labeled_count += 1
+                        if ball.get("ball_color") == "red":
+                            red_count += 1
+                        elif ball.get("ball_color") == "white":
+                            white_count += 1
+                    elif include_negatives and not dets and neg_count < max(2, len(extracted) // 4):
+                        # Save clean negative frames (zero raw detections) for review
+                        (LABELS_DIR / f"{img_path.stem}.txt").write_text("", encoding="utf-8")
+                        _mark_needs_review([img_path.name])
+                        neg_count += 1
+        return {
+            "extracted": len(extracted),
+            "labeled": labeled_count,
+            "red": red_count,
+            "white": white_count,
+            "negatives": neg_count,
+            "pending": max(0, len(extracted) - labeled_count - neg_count),
+        }
+
+    @router.post("/youtube/check")
+    async def check_youtube_training(request: Request, _=auth_dep):
+        body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+        info = inspect_youtube_video(body.get("url", ""))
+        if not info.get("ok"):
+            raise HTTPException(422 if not info.get("missing_dependency") else 501, info.get("error", "YouTube URL inaccessible"))
+        return {"ok": True, "title": info["title"], "duration": info["duration"], "url": info["webpage_url"]}
+
+    @router.post("/youtube/import")
+    async def import_youtube_frames(request: Request, _=auth_dep):
+        """Download permitted YouTube clip, extract sharp frames, and auto-label red/white balls for review."""
+        import tempfile
+        body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+        url = str(body.get("url") or "").strip()
+        max_frames = max(5, min(120, int(body.get("max_frames", 40))))
+        include_negatives = bool(body.get("include_negatives", True))
+
+        info = inspect_youtube_video(url)
+        if not info.get("ok"):
+            raise HTTPException(422 if not info.get("missing_dependency") else 501, info.get("error", "YouTube URL inaccessible"))
+        if info.get("duration", 0) > 1200:
+            raise HTTPException(400, "Please choose a YouTube clip under 20 minutes for training extraction.")
+
+        import yt_dlp
+        tmp_dir = tempfile.mkdtemp(prefix="yt_train_")
+        out_tpl = str(Path(tmp_dir) / "clip.%(ext)s")
+        try:
+            dl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+                "outtmpl": out_tpl,
+                "max_filesize": 400 * 1024 * 1024,
+            }
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                ydl.download([info["webpage_url"]])
+            downloaded = next((p for p in Path(tmp_dir).iterdir() if p.is_file()), None)
+            if not downloaded:
+                raise HTTPException(502, "YouTube clip download produced no file.")
+            stats = _extract_and_autolabel_video(str(downloaded), "yt", max_frames=max_frames, include_negatives=include_negatives)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(422, f"Unable to process YouTube video: {exc}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        _log(
+            f"📺 Imported YouTube '{info['title']}': {stats['extracted']} frames, "
+            f"{stats['labeled']} ball labels (red={stats['red']}, white={stats['white']}), "
+            f"{stats['negatives']} negative samples queued for review"
+        )
+        return {"ok": True, "title": info["title"], **stats}
+
     @router.post("/video/import")
     async def import_video_frames(request: Request, filename: str = "clip.mp4", max_frames: int = 40, _=auth_dep):
         """Extract evenly-spaced frames from a cricket video and auto-label them."""
         import tempfile
-        import cv2
         body = await request.body()
         if len(body) < 10_000:
             raise HTTPException(400, "Uploaded video is empty or invalid.")
@@ -941,69 +1254,16 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
         ext = Path(filename).suffix.lower() or ".mp4"
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=ext)
         os.close(tmp_fd)
-        extracted = []
         try:
             Path(tmp_path).write_bytes(body)
-            cap = cv2.VideoCapture(tmp_path)
-            if not cap.isOpened():
-                raise HTTPException(400, "Could not decode uploaded video file.")
-            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            step = max(1, total // max_frames) if total > max_frames else 1
-            IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-            idx = 0
-            while len(extracted) < max_frames:
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    break
-                if idx % step == 0:
-                    name = f"vid_{int(time.time() * 1000)}_{len(extracted):03d}.jpg"
-                    out_p = IMAGES_DIR / name
-                    okj, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                    if okj:
-                        out_p.write_bytes(jpg.tobytes())
-                        extracted.append(out_p)
-                idx += 1
-            cap.release()
+            stats = _extract_and_autolabel_video(tmp_path, "vid", max_frames=max_frames, include_negatives=False)
         finally:
             try:
                 Path(tmp_path).unlink(missing_ok=True)
             except Exception:
                 pass
 
-        labeled_count = 0
-        model_path = MODELS_DIR / "best.pt"
-        if extracted and model_path.exists():
-            from ultralytics import YOLO
-            model = YOLO(str(model_path))
-            for img_path in extracted:
-                res = model.predict(str(img_path), imgsz=640, conf=0.35, verbose=False, device="cpu")
-                best_box, best_conf = None, 0.0
-                if res and len(res) > 0:
-                    ih, iw = res[0].orig_shape[:2]
-                    for b in res[0].boxes:
-                        conf = float(b.conf[0])
-                        x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
-                        bw, bh = abs(x2 - x1) / max(1, iw), abs(y2 - y1) / max(1, ih)
-                        if bw <= 0 or bh <= 0:
-                            continue
-                        ratio = (bw * iw) / max(1e-6, (bh * ih))
-                        if bw <= 0.12 and bh <= 0.15 and 0.35 <= ratio <= 2.8 and conf > best_conf:
-                            best_conf = conf
-                            best_box = (
-                                max(0.001, min(0.999, ((x1 + x2) / 2.0) / iw)),
-                                max(0.001, min(0.999, ((y1 + y2) / 2.0) / ih)),
-                                max(0.002, min(0.999, bw)),
-                                max(0.002, min(0.999, bh)),
-                            )
-                if best_box is not None:
-                    cx, cy, w, h = best_box
-                    (LABELS_DIR / f"{img_path.stem}.txt").write_text(
-                        f"0 {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}\n", encoding="utf-8"
-                    )
-                    _mark_needs_review([img_path.name])
-                    labeled_count += 1
-
-        _log(f"🎬 Imported video ({Path(filename).name}): extracted {len(extracted)} frames, auto-labeled {labeled_count}")
-        return {"extracted": len(extracted), "labeled": labeled_count, "pending": len(extracted) - labeled_count}
+        _log(f"🎬 Imported video ({Path(filename).name}): extracted {stats['extracted']} frames, auto-labeled {stats['labeled']}")
+        return {"extracted": stats["extracted"], "labeled": stats["labeled"], "red": stats["red"], "white": stats["white"], "pending": stats["pending"]}
 
     return router

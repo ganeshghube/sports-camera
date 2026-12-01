@@ -11,7 +11,7 @@ export HOST="${HOST:-0.0.0.0}"
 export PORT="${PORT:-8000}"
 export ANDROID_DATA="${ANDROID_DATA:-/data}"
 
-REQ_CHECK="import fastapi, uvicorn, httpx, dotenv, psutil, websocket, cv2, numpy, ultralytics, serial"
+REQ_CHECK="import fastapi, uvicorn, httpx, dotenv, psutil, websocket, cv2, numpy, ultralytics, serial, yt_dlp"
 
 # 0. Start immediately if dependencies exist; otherwise run setup_android.sh
 if [ ! -x "${ROOT_DIR}/.venv-android/bin/python" ] || ! "${ROOT_DIR}/.venv-android/bin/python" -c "${REQ_CHECK}" >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then

@@ -86,6 +86,20 @@
    <a class="btn" href="training.html">🎯 AI Training</a>
    <a class="btn" href="settings.html">⚙ Setup Camera / Streaming</a>
   </div>
+  <div class="action-row" style="padding-top:10px;border-top:1px dashed var(--border)">
+   <span style="font-weight:700;font-size:12px">📺 YouTube / Video Test:</span>
+   <input class="in" id="ytTestUrl" placeholder="Paste YouTube URL to test tracking (no motor movement)…" style="flex:1;min-width:220px;padding:7px 10px">
+   <button class="btn primary" id="ytTestBtn">▶ Test YouTube</button>
+   <input type="file" id="localTestVideoInput" accept="video/*" style="display:none">
+   <button class="btn" id="localTestBtn">📁 Test Local Video</button>
+   <button class="btn" id="stopVideoTestBtn" style="display:none">⏹ Exit Video Test</button>
+   <div id="videoInspectControls" style="display:none;gap:6px;align-items:center">
+    <button class="btn" id="vPauseBtn">⏸ Pause</button>
+    <button class="btn" id="vPrevBtn" title="Step back 1 frame">⏮ -1</button>
+    <button class="btn" id="vStepBtn" title="Step forward 1 frame">⏭ +1 Frame</button>
+    <span class="hint" id="vFramePos">0 / 0</span>
+   </div>
+  </div>
  </div>
 </section>
 
@@ -96,7 +110,8 @@
  </div></div>
  <div class="cl-card status-card"><div class="hd">Ball Tracking & Auto Zoom</div><div class="bd">
   <div class="status-line"><span>Tracking Status</span><b id="trackingStatus">OFF</b></div>
-  <div class="status-line"><span>Confidence</span><b id="confidence">—</b></div>
+  <div class="status-line"><span>Confidence / Ball</span><b id="confidence">—</b></div>
+  <div class="status-line"><span>Test Stats (Hits/Miss)</span><b id="testStatsLine">—</b></div>
   <div class="status-line"><span>Auto Zoom</span><b id="zoomStatus">OFF (1.0x)</b></div>
   <div class="status-line"><span>Continuous Learning</span><b id="autoTrainStatus">ACTIVE</b></div>
  </div></div>
@@ -252,6 +267,19 @@
   let ws=CL.tracker({
     onStatus:m=>{
       camera=!!m.camera_running;
+      const isVideoTest = m.camera_type === "video_test";
+      $("stopVideoTestBtn").style.display = isVideoTest ? "" : "none";
+      $("videoInspectControls").style.display = isVideoTest ? "inline-flex" : "none";
+      if (isVideoTest) {
+        $("vPauseBtn").textContent = m.video_paused ? "▶ Resume" : "⏸ Pause";
+        $("vFramePos").textContent = `${m.video_frame_idx || 0} / ${m.video_total_frames || "?"}`;
+        window.__lastVideoFrameIdx = m.video_frame_idx || 0;
+        window.__videoPaused = !!m.video_paused;
+      }
+      if (m.test_stats) {
+        const ts = m.test_stats;
+        $("testStatsLine").textContent = `${ts.detected || 0} hits · ${ts.missed || 0} miss · ${ts.low_conf_rejected || 0} low-conf (R:${ts.red || 0} W:${ts.white || 0})`;
+      }
       if(m.frame_width){lastFrameW=m.frame_width;lastFrameH=m.frame_height||lastFrameH;}
       if(m.detected){
         detection = Object.assign({}, detection || {}, m);
@@ -264,8 +292,9 @@
         setAutoZoomUI(m.auto_zoom);
       }
       if(m.detected){
-        $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}% • X ${m.x} Y ${m.y}`;
-        $("confidence").textContent=Math.round((m.confidence||0)*100)+"%";
+        const cTag = m.ball_color && m.ball_color !== "unknown" ? ` • ${m.ball_color.toUpperCase()}` : "";
+        $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`;
+        $("confidence").textContent=Math.round((m.confidence||0)*100)+"%"+cTag;
         $("ballHud").className="hud-pill good";
       }else{
         $("ballHud").textContent=tracking ? "BALL: SEARCHING" : "BALL: NOT DETECTED";
@@ -278,8 +307,9 @@
     onDetection:m=>{
       detection=m; lastDetectionAt=Date.now();
       if(m.frame_width){lastFrameW=m.frame_width;lastFrameH=m.frame_height||lastFrameH;}
-      $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}% • X ${m.x} Y ${m.y}`;
-      $("confidence").textContent=Math.round((m.confidence||0)*100)+"%";
+      const cTag = m.ball_color && m.ball_color !== "unknown" ? ` • ${m.ball_color.toUpperCase()}` : "";
+      $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`;
+      $("confidence").textContent=Math.round((m.confidence||0)*100)+"%"+cTag;
       $("ballHud").className="hud-pill good";
       drawTracking();
     },
@@ -333,19 +363,35 @@
     const bw=Math.max(20,(b[2]-b[0])*scale), bh=Math.max(20,(b[3]-b[1])*scale);
 
     tctx.save();
+    // Draw recent ball trajectory trail
+    if (Array.isArray(detection.trail) && detection.trail.length > 1) {
+      for (let i = 1; i < detection.trail.length; i++) {
+        const [px0, py0] = detection.trail[i - 1];
+        const [px1, py1] = detection.trail[i];
+        const alpha = i / detection.trail.length;
+        tctx.strokeStyle = `rgba(250, 204, 21, ${(0.25 + 0.7 * alpha).toFixed(2)})`;
+        tctx.lineWidth = 1.5 + 2.5 * alpha;
+        tctx.beginPath();
+        tctx.moveTo(ox + px0 * scale, oy + py0 * scale);
+        tctx.lineTo(ox + px1 * scale, oy + py1 * scale);
+        tctx.stroke();
+      }
+    }
+
     // High-contrast outer stroke
     tctx.strokeStyle="rgba(0,0,0,0.75)";
     tctx.lineWidth=5;
     tctx.strokeRect(bx1-1,by1-1,bw+2,bh+2);
 
-    // Glowing green tracking rectangle
-    tctx.strokeStyle="#00ff88";
+    // Glowing green tracking rectangle (red/white color tint when identified)
+    const boxColor = detection.ball_color === "red" ? "#ff5252" : detection.ball_color === "white" ? "#38bdf8" : "#00ff88";
+    tctx.strokeStyle=boxColor;
     tctx.lineWidth=3;
     tctx.strokeRect(bx1,by1,bw,bh);
 
     // Sports broadcast corner brackets
     const cl=Math.max(6,Math.min(14,Math.min(bw,bh)*0.3));
-    tctx.strokeStyle="#00ff88";
+    tctx.strokeStyle=boxColor;
     tctx.lineWidth=4;
     tctx.beginPath();
     tctx.moveTo(bx1,by1+cl); tctx.lineTo(bx1,by1); tctx.lineTo(bx1+cl,by1);
@@ -354,15 +400,16 @@
     tctx.moveTo(bx1+bw-cl,by1+bh); tctx.lineTo(bx1+bw,by1+bh); tctx.lineTo(bx1+bw,by1+bh-cl);
     tctx.stroke();
 
-    // High-visibility label tag
+    // High-visibility label tag with red/white identification
     const confVal=Math.round((detection.confidence||0)*100);
-    const pct=confVal>0?`🏏 BALL ${confVal}%`:"🏏 BALL";
+    const colorIcon = detection.ball_color === "red" ? "🔴 RED BALL" : detection.ball_color === "white" ? "⚪ WHITE BALL" : "🏏 BALL";
+    const pct=confVal>0?`${colorIcon} ${confVal}%`:colorIcon;
     tctx.font="bold 12px Inter,sans-serif";
     const tw=tctx.measureText(pct).width;
     const tagY=Math.max(18,by1-6);
     tctx.fillStyle="rgba(0,0,0,0.85)";
     tctx.fillRect(bx1,tagY-14,tw+10,18);
-    tctx.fillStyle="#00ff88";
+    tctx.fillStyle=boxColor;
     tctx.fillText(pct,bx1+5,tagY-1);
 
     // Center crosshair & point
@@ -511,6 +558,60 @@
     show("Auto Zoom speed set to " + zoomSpeedModes[zoomSpeedIdx].label);
   };
 
+  $("ytTestBtn").onclick = async () => {
+    const url = ($("ytTestUrl").value || "").trim();
+    if (!url) { show("Paste a YouTube URL or choose a local video file.", true); return; }
+    try {
+      $("ytTestBtn").disabled = true;
+      show("Validating YouTube URL & starting shared tracker…");
+      const r = await CL.api("/api/camera/video-test/start", { method: "POST", body: { url } });
+      show(`Testing "${r.title}" (motors disabled)`);
+      CL.toast(`▶ Video test started: ${r.title}`);
+    } catch (e) {
+      show(e.message, true);
+      CL.toast(e.message, true);
+    } finally {
+      $("ytTestBtn").disabled = false;
+    }
+  };
+
+  $("localTestBtn").onclick = () => $("localTestVideoInput").click();
+  $("localTestVideoInput").onchange = async () => {
+    const file = $("localTestVideoInput").files && $("localTestVideoInput").files[0];
+    if (!file) return;
+    try {
+      $("localTestBtn").disabled = true;
+      show(`Uploading ${file.name} for tracking test…`);
+      const res = await fetch("/api/camera/video-test/upload?filename=" + encodeURIComponent(file.name), {
+        method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file, credentials: "same-origin"
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Video test upload failed");
+      show(`Testing "${data.title}" (motors disabled)`);
+      CL.toast(`▶ Video test started: ${data.title}`);
+    } catch (e) {
+      show(e.message, true);
+      CL.toast(e.message, true);
+    } finally {
+      $("localTestBtn").disabled = false;
+      $("localTestVideoInput").value = "";
+    }
+  };
+
+  $("stopVideoTestBtn").onclick = async () => {
+    try {
+      await CL.api("/api/camera/video-test/stop", { method: "POST" });
+      show("Exited video test mode; camera configuration restored.");
+    } catch (e) { show(e.message, true); }
+  };
+
+  $("vPauseBtn").onclick = () => { ws.send(window.__videoPaused ? "video_resume" : "video_pause"); };
+  $("vStepBtn").onclick = () => { ws.send("video_step"); };
+  $("vPrevBtn").onclick = () => {
+    const target = Math.max(0, (window.__lastVideoFrameIdx || 2) - 2);
+    ws.send("video_seek", { frame: target });
+  };
+
   async function poll(){
     try{
       const [r,s]=await Promise.all([CL.api("/api/recording/status"),CL.api("/api/stream/status")]);
@@ -526,7 +627,7 @@
       $("ytHealth").style.color=yd.ingest_health==="GOOD"?"var(--green)":yd.ingest_health==="DEGRADED"?"var(--orange)":"";
       const cam=s.camera||{}; const sys=cam.system||{};
       $("cpuHealth").textContent=`${sys.cpu_load_1m??"—"} load · ${sys.cpu_temp_c??"—"}°C`;
-      $("camAiLatency").textContent=cam.latency_ms==null?"—":cam.latency_ms+" ms";
+      $("camAiLatency").textContent=cam.latency_ms==null?"—":`${cam.latency_ms} ms (AI: ${cam.inference_ms ?? "—"} ms)`;
       $("aiFpsHealth").textContent=cam.fps??"—";
       $("motorHealth").textContent=cam.motor||"STOPPED";
       ytLive=["LIVE","STARTING"].includes(yd.status); 

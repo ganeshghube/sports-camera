@@ -47,7 +47,7 @@ fi
 
 # 3. Verify installation
 echo "🔍 Step 3/4: Verifying installed Python modules & binaries..."
-.venv-android/bin/python -c "import fastapi, uvicorn, websockets, httpx, dotenv, psutil, websocket, cv2, numpy, torch, ultralytics, serial; print('✅ All Python dependencies verified!')"
+.venv-android/bin/python -c "import fastapi, uvicorn, websockets, httpx, dotenv, psutil, websocket, cv2, numpy, torch, ultralytics, serial, yt_dlp; print('✅ All Python dependencies verified!')"
 command -v ffmpeg >/dev/null 2>&1 && echo "✅ FFmpeg verified!" || echo "⚠️  FFmpeg not found on PATH."
 
 # 4. Create default Android .env if not exists

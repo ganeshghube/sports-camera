@@ -11,7 +11,7 @@ def test_training_page_provides_the_shell_mount_point():
     text = page.read_text(encoding="utf-8")
 
     assert '<div id="page">' in text
-    assert text.index('<div id="page">') < text.index('<script src="js/app.js"></script>')
+    assert text.index('<div id="page">') < text.index('src="js/app.js')
 
 
 def test_capture_uses_the_existing_live_camera_frame():

@@ -303,6 +303,7 @@
 
   let selectedType = "network";
   let S = null;
+  let loadedRtsp = "";
 
   const types = {
     network: "Wi-Fi / RTSP",
@@ -386,7 +387,8 @@
       "Selected: " + (types[selectedType] || selectedType);
 
     $("test_mode").checked = !!S.test_mode;
-    $("rtsp_url").value = S.rtsp_url || "";
+    loadedRtsp = S.rtsp_url || "";
+    $("rtsp_url").value = loadedRtsp;
 
     $("camera_device").value =
       S.camera_device === undefined ||
@@ -430,7 +432,7 @@
     applyProfile();
 
     $("auto_camera_track").value = String(S.auto_camera_track !== false);
-    $("min_track_confidence").value = String(S.min_track_confidence || 0.35);
+    $("min_track_confidence").value = Number(S.min_track_confidence ?? 0.35).toFixed(2);
     $("ai_max_fps").value = String(S.ai_max_fps || 20);
 
     $("motor_driver").value = S.motor_driver || "none";
@@ -452,7 +454,7 @@
     try {
       $("cameraError").style.display = "none";
 
-      const r = await CL.api("/api/cameras");
+      const r = await CL.api("/api/cameras?probe=1");
       const cameras = Array.isArray(r.cameras) ? r.cameras : [];
 
       $("cameraList").innerHTML = cameras.length
@@ -496,7 +498,7 @@
   $("detectAndroid").onclick = async () => {
     try {
       $("cameraError").style.display = "none";
-      const r = await CL.api("/api/cameras");
+      const r = await CL.api("/api/cameras?probe=1");
       const cameras = Array.isArray(r.cameras) ? r.cameras : [];
       const androidCam = cameras.find(c => c.type === "android")
         || cameras.find(c => String(c.device || "").includes("8080"));
@@ -549,15 +551,13 @@
       dest.custom.username = $("custom_username").value;
       dest.custom.password = $("custom_password").value;
 
-      S = await CL.api("/api/settings", {
-        method: "PUT",
-        body: {
+      const rtspVal = $("rtsp_url").value.trim();
+      const body = {
           test_mode: $("test_mode").checked,
 
           camera_type: selectedType,
           camera_device: $("camera_device").value,
           camera_name: $("camera_name").value,
-          rtsp_url: $("rtsp_url").value,
           resolution: $("resolution").value,
           fps: Number($("fps").value),
           ai_device: $("ai_device").value,
@@ -590,7 +590,14 @@
           tilt_dir_pin: Number($("tilt_dir_pin").value) || 23,
 
           dest
-        }
+      };
+      if (!(loadedRtsp.includes("***") && rtspVal === loadedRtsp)) {
+        body.rtsp_url = rtspVal;
+      }
+
+      S = await CL.api("/api/settings", {
+        method: "PUT",
+        body
       });
 
       [

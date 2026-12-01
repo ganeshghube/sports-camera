@@ -57,12 +57,14 @@ def runtime_config():
     cfg.setdefault("auto_camera_track", True)
     cfg.setdefault("min_track_confidence", 0.25)
     cfg.setdefault("ai_max_fps", 30)
-    cfg.setdefault("input_size", 384)
+    cfg.setdefault("input_size", INPUT_SIZE)
     cfg.setdefault("motor_driver", MOTOR_DRIVER)
     cfg.setdefault("pan_step_pin", PAN_STEP_PIN)
     cfg.setdefault("pan_dir_pin", PAN_DIR_PIN)
     cfg.setdefault("tilt_step_pin", TILT_STEP_PIN)
     cfg.setdefault("tilt_dir_pin", TILT_DIR_PIN)
+    cfg.setdefault("video_source", "")
+    cfg.setdefault("video_loop", True)
     return cfg
 
 
@@ -70,12 +72,13 @@ def runtime_config():
 RTSP_URL = _env("RTSP_URL", "rtsp://192.168.1.219:8080/h264.sdp")
 MODEL_PATH = _env("MODEL_PATH", "models/best.pt")
 DEVICE = _env("DEVICE", "AUTO").upper()            # AUTO | GPU | CPU
-CONFIDENCE = _env("CONFIDENCE", 0.15, float)
-INPUT_SIZE = _env("INPUT_SIZE", 256, int)          # detection resolution (256 = 25+ FPS real-time CPU inference)
+CONFIDENCE = _env("CONFIDENCE", 0.18, float)
+INPUT_SIZE = _env("INPUT_SIZE", 416, int)          # matches models/best.pt training imgsz (416)
+AUTO_OPTIMIZE_IMGSZ = _env("AUTO_OPTIMIZE_IMGSZ", True, bool)
 BALL_CLASS_ID = _env("BALL_CLASS_ID", 0, int)
 INFERENCE_EVERY_N_FRAMES = _env("INFERENCE_EVERY_N_FRAMES", 1, int)
 AI_MAX_FPS = _env("AI_MAX_FPS", 30, int)
-MIN_TRACK_CONFIDENCE = _env("MIN_TRACK_CONFIDENCE", 0.18, float)
+MIN_TRACK_CONFIDENCE = _env("MIN_TRACK_CONFIDENCE", 0.30, float)
 AUTO_CAMERA_TRACK = _env("AUTO_CAMERA_TRACK", True, bool)
 DIGITAL_ZOOM = _env("DIGITAL_ZOOM", 1.0, float)    # 1.0 = no zoom, 2.0 = 2x zoom
 
@@ -88,12 +91,14 @@ WINDOW_NAME = "Cricket Phone Ball Tracker"
 MAX_LOST_FRAMES = _env("MAX_LOST_FRAMES", 8, int)
 TARGET_X = _env("TARGET_X", 0.50, float)
 TARGET_Y = _env("TARGET_Y", 0.50, float)
-DEAD_ZONE_X = _env("DEAD_ZONE_X", 0.10, float)
-DEAD_ZONE_Y = _env("DEAD_ZONE_Y", 0.10, float)
+DEAD_ZONE_X = _env("DEAD_ZONE_X", 0.08, float)
+DEAD_ZONE_Y = _env("DEAD_ZONE_Y", 0.08, float)
 MAX_PAN_SPEED = _env("MAX_PAN_SPEED", 100, int)
 MAX_TILT_SPEED = _env("MAX_TILT_SPEED", 80, int)
 PAN_GAIN = _env("PAN_GAIN", 140, int)
 TILT_GAIN = _env("TILT_GAIN", 110, int)
+MOTOR_DAMPING = _env("MOTOR_DAMPING", 0.012, float)
+MOTOR_SLEW_STEP = _env("MOTOR_SLEW_STEP", 35, int)
 CONTROL_INTERVAL = _env("CONTROL_INTERVAL", 0.03, float)
 PAN_REVERSE = _env("PAN_REVERSE", False, bool)
 TILT_REVERSE = _env("TILT_REVERSE", True, bool)
@@ -236,12 +241,15 @@ class PanTiltController:
 
 # ------------------------------------------------------------ MODEL
 class Detector:
-    """YOLO detector using native PyTorch / Ultralytics."""
+    """YOLO detector with Conv+BN fusion, warmup, and optional OpenVINO/CUDA FP16 acceleration."""
 
     def __init__(self):
         self.yolo_model = None
         self.device_used = None
         self.predict_device = "cpu"
+        self.use_half = False
+        self.effective_imgsz = INPUT_SIZE
+        self.model_imgsz = None
         self.error = None
         self.ov_version = None
 
@@ -251,6 +259,7 @@ class Detector:
 
     def load(self, model_path=None):
         self.yolo_model, self.error = None, None
+        self.use_half = False
         model_path = model_path or MODEL_PATH
 
         if not os.path.exists(model_path):
@@ -262,7 +271,6 @@ class Detector:
             has_cuda = torch.cuda.is_available()
             has_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
 
-            # Safely probe device capabilities for Ultralytics
             self.predict_device = "cpu"
             self.device_used = "CPU (PyTorch)"
 
@@ -270,6 +278,7 @@ class Detector:
                 if has_cuda:
                     self.predict_device = "0"
                     self.device_used = "GPU (CUDA)"
+                    self.use_half = True
                 elif has_xpu:
                     try:
                         from ultralytics.utils.torch_utils import select_device
@@ -280,47 +289,105 @@ class Detector:
                         self.predict_device = "cpu"
                         self.device_used = "CPU (PyTorch)"
 
-            log(f"Loading native PyTorch/Ultralytics model: {model_path} on {self.device_used}...")
             from ultralytics import YOLO
-            self.yolo_model = YOLO(model_path)
-            self.ov_version = "PyTorch"
-            log(f"Model loaded with Ultralytics on {self.device_used}")
+
+            # Optional OpenVINO IR acceleration on CPU when available
+            ov_dir = Path(model_path).with_name(f"{Path(model_path).stem}_openvino_model")
+            loaded_ov = False
+            if self.predict_device == "cpu" and ov_dir.is_dir():
+                try:
+                    import openvino  # noqa: F401
+                    log(f"Loading OpenVINO model: {ov_dir}...")
+                    self.yolo_model = YOLO(str(ov_dir), task="detect")
+                    self.device_used = "CPU (OpenVINO)"
+                    self.ov_version = "OpenVINO"
+                    loaded_ov = True
+                except Exception as ov_exc:
+                    log(f"OpenVINO unavailable ({ov_exc}); using PyTorch")
+
+            if not loaded_ov:
+                log(f"Loading native PyTorch/Ultralytics model: {model_path} on {self.device_used}...")
+                self.yolo_model = YOLO(model_path)
+                self.ov_version = "PyTorch"
+                try:
+                    if hasattr(self.yolo_model, "model") and hasattr(self.yolo_model.model, "fuse"):
+                        self.yolo_model.model.fuse(verbose=False)
+                except Exception:
+                    pass
+
+            # Align CPU inference resolution with model training imgsz to avoid 640px CPU slowdown
+            try:
+                m_args = getattr(getattr(self.yolo_model, "model", None), "args", None)
+                if isinstance(m_args, dict) and m_args.get("imgsz"):
+                    self.model_imgsz = int(m_args["imgsz"])
+            except Exception:
+                self.model_imgsz = None
+
+            if self.predict_device == "cpu" and AUTO_OPTIMIZE_IMGSZ:
+                target_sz = self.model_imgsz or 416
+                self.effective_imgsz = max(256, min(int(INPUT_SIZE), int(target_sz)))
+            else:
+                self.effective_imgsz = int(INPUT_SIZE)
+
+            # Warm up inference graph once during load so the first live frame is fast
+            try:
+                warm = np.zeros((self.effective_imgsz, self.effective_imgsz, 3), dtype=np.uint8)
+                warm_kw = dict(imgsz=self.effective_imgsz, conf=CONFIDENCE, verbose=False, device=self.predict_device)
+                if self.use_half:
+                    warm_kw["half"] = True
+                self.yolo_model.predict(warm, **warm_kw)
+            except Exception:
+                self.use_half = False
+
+            log(f"Model loaded ({self.device_used}, imgsz={self.effective_imgsz})")
             return True
         except Exception as exc:
             self.error = f"Model load failed: {exc}"
             log(f"❌ {self.error}")
             return False
 
+    def _parse_results(self, results):
+        dets = []
+        if results and len(results) > 0 and results[0].boxes is not None:
+            for b in results[0].boxes:
+                conf = float(b.conf[0])
+                x1, y1, x2, y2 = [int(v) for v in b.xyxy[0]]
+                dets.append({"box": (x1, y1, x2, y2), "confidence": conf})
+        return dets
+
     def detect(self, frame):
         if self.yolo_model is None:
             return []
         try:
-            results = self.yolo_model.predict(
-                frame, imgsz=INPUT_SIZE, conf=CONFIDENCE, verbose=False, device=self.predict_device
+            pred_kw = dict(
+                imgsz=self.effective_imgsz,
+                conf=CONFIDENCE,
+                iou=0.45,
+                max_det=12,
+                verbose=False,
+                device=self.predict_device,
             )
-            dets = []
-            if results and len(results) > 0:
-                for b in results[0].boxes:
-                    conf = float(b.conf[0])
-                    x1, y1, x2, y2 = [int(v) for v in b.xyxy[0]]
-                    dets.append({"box": (x1, y1, x2, y2), "confidence": conf})
-            return dets
+            if self.use_half:
+                pred_kw["half"] = True
+            results = self.yolo_model.predict(frame, **pred_kw)
+            return self._parse_results(results)
         except Exception as exc:
             if self.predict_device != "cpu":
                 log(f"⚠️ Predict failed on {self.predict_device} ({exc}); falling back to CPU")
                 self.predict_device = "cpu"
                 self.device_used = "CPU (PyTorch)"
+                self.use_half = False
                 try:
                     results = self.yolo_model.predict(
-                        frame, imgsz=INPUT_SIZE, conf=CONFIDENCE, verbose=False, device="cpu"
+                        frame,
+                        imgsz=self.effective_imgsz,
+                        conf=CONFIDENCE,
+                        iou=0.45,
+                        max_det=12,
+                        verbose=False,
+                        device="cpu",
                     )
-                    dets = []
-                    if results and len(results) > 0:
-                        for b in results[0].boxes:
-                            conf = float(b.conf[0])
-                            x1, y1, x2, y2 = [int(v) for v in b.xyxy[0]]
-                            dets.append({"box": (x1, y1, x2, y2), "confidence": conf})
-                    return dets
+                    return self._parse_results(results)
                 except Exception as exc2:
                     log(f"Predict error on CPU fallback: {exc2}")
                     return []
@@ -328,39 +395,140 @@ class Detector:
             return []
 
 
-def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y=None):
+def classify_ball_color(frame, box):
+    """Lightweight crop-only red/white ball identification & false-positive scoring.
+
+    Runs only on candidate YOLO crops (< 0.1 ms total) so full-frame FPS is untouched.
+    Returns (color_label, plausible, score_adjust).
+    """
+    if frame is None or box is None:
+        return "unknown", True, 0.0
+    fh, fw = frame.shape[:2]
+    x1, y1, x2, y2 = [int(v) for v in box]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(fw, x2), min(fh, y2)
+    cw, ch = x2 - x1, y2 - y1
+    if cw < 3 or ch < 3:
+        return "unknown", False, -0.5
+
+    crop = frame[y1:y2, x1:x2]
+    # Focus on inner core (65%) so turf/pitch background corners don't dominate color
+    mx, my = max(0, cw // 5), max(0, ch // 5)
+    core = crop[my:max(my + 1, ch - my), mx:max(mx + 1, cw - mx)]
+    if core.size == 0:
+        core = crop
+
+    b = core[:, :, 0].astype(np.float32)
+    g = core[:, :, 1].astype(np.float32)
+    r = core[:, :, 2].astype(np.float32)
+    red_excess = float(np.mean(r - np.maximum(g, b)))
+    mean_v = float(np.mean(np.maximum(np.maximum(r, g), b)))
+    min_c = np.minimum(np.minimum(r, g), b)
+    max_c = np.maximum(np.maximum(r, g), b)
+    sat = float(np.mean((max_c - min_c) / np.maximum(1.0, max_c)))
+    white_frac = float(np.mean((max_c >= 165.0) & ((max_c - min_c) <= 60.0)))
+    green_frac = float(np.mean((g > r + 15.0) & (g > b + 15.0)))
+
+    # Reject crops that are overwhelmingly flat green turf
+    if green_frac > 0.72:
+        return "unknown", False, -0.35
+
+    if red_excess >= 28.0:
+        return "red", True, 0.08
+
+    if white_frac >= 0.30 and sat <= 0.34 and mean_v >= 145.0:
+        # Reject solid flat white banners/walls where even the outer crop corners have no contrast
+        crop_max = np.max(crop.astype(np.float32), axis=2)
+        crop_min = np.min(crop.astype(np.float32), axis=2)
+        crop_white = float(np.mean((crop_max >= 165.0) & ((crop_max - crop_min) <= 60.0)))
+        crop_std = float(np.std(crop))
+        if crop_white > 0.94 and crop_std < 8.0 and min(cw, ch) > 16:
+            return "white", True, -0.18
+        return "white", True, 0.05
+
+    return "unknown", True, 0.0
+
+
+class StaticFalsePositiveTracker:
+    """Suppress persistent stationary false detections (shoes, boundary boards, crease marks)."""
+
+    def __init__(self, radius_px=8.0, trigger_count=18):
+        self.radius_px = float(radius_px)
+        self.trigger_count = int(trigger_count)
+        self._spots = []  # list of [x, y, count, last_seen_ts]
+
+    def reset(self):
+        self._spots.clear()
+
+    def penalty(self, cx, cy, conf):
+        if conf >= 0.65:
+            return 0.0
+        now = time.monotonic()
+        self._spots = [s for s in self._spots if now - s[3] < 4.0]
+        for s in self._spots:
+            if ((s[0] - cx) ** 2 + (s[1] - cy) ** 2) ** 0.5 <= self.radius_px:
+                s[0] = 0.8 * s[0] + 0.2 * cx
+                s[1] = 0.8 * s[1] + 0.2 * cy
+                s[2] += 1
+                s[3] = now
+                if s[2] >= self.trigger_count:
+                    return -0.25
+                return 0.0
+        self._spots.append([cx, cy, 1, now])
+        if len(self._spots) > 24:
+            self._spots.pop(0)
+        return 0.0
+
+
+def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y=None, frame=None, static_fp=None):
     if not detections:
         return None
     candidates = detections
     if frame_w and frame_h:
-        max_w = frame_w * 0.35
-        max_h = frame_h * 0.35
+        max_w = frame_w * 0.14
+        max_h = frame_h * 0.16
         filtered = []
         for d in detections:
             x1, y1, x2, y2 = d["box"]
             bw, bh = abs(x2 - x1), abs(y2 - y1)
-            if bw <= 1 or bh <= 1:
+            if bw <= 2 or bh <= 2:
                 continue
             ratio = bw / bh
-            if bw <= max_w and bh <= max_h and 0.40 <= ratio <= 2.5:
+            if bw <= max_w and bh <= max_h and 0.42 <= ratio <= 2.4:
                 filtered.append(d)
-        if filtered:
-            candidates = filtered
-    if not candidates:
+        if not filtered:
+            return None
+        candidates = filtered
+
+    enriched = []
+    for d in candidates:
+        cx = (d["box"][0] + d["box"][2]) / 2.0
+        cy = (d["box"][1] + d["box"][3]) / 2.0
+        color, plausible, c_adj = classify_ball_color(frame, d["box"])
+        if not plausible and d["confidence"] < 0.55:
+            continue
+        fp_pen = static_fp.penalty(cx, cy, d["confidence"]) if static_fp is not None else 0.0
+        enriched.append({**d, "_cx": cx, "_cy": cy, "ball_color": color, "_adj": c_adj + fp_pen})
+
+    if not enriched:
         return None
+
     if prev_x is not None and prev_y is not None:
         def score(d):
-            cx = (d["box"][0] + d["box"][2]) / 2.0
-            cy = (d["box"][1] + d["box"][3]) / 2.0
-            dist = ((cx - prev_x) ** 2 + (cy - prev_y) ** 2) ** 0.5
-            dist_penalty = min(1.0, dist / max(frame_w or 640, 1))
-            return d["confidence"] * 1.5 - dist_penalty * 0.8
-        best = max(candidates, key=score)
+            dist = ((d["_cx"] - prev_x) ** 2 + (d["_cy"] - prev_y) ** 2) ** 0.5
+            dist_penalty = min(0.85, dist / max(frame_w or 640, 1))
+            return d["confidence"] * 1.5 + d["_adj"] - dist_penalty * 0.65
+        best = max(enriched, key=score)
     else:
-        best = max(candidates, key=lambda x: x["confidence"])
-    x1, y1, x2, y2 = best["box"]
-    return {"x": (x1 + x2) / 2.0, "y": (y1 + y2) / 2.0,
-            "confidence": best["confidence"], "box": best["box"]}
+        best = max(enriched, key=lambda x: x["confidence"] + x["_adj"])
+
+    return {
+        "x": best["_cx"],
+        "y": best["_cy"],
+        "confidence": best["confidence"],
+        "box": best["box"],
+        "ball_color": best.get("ball_color", "unknown"),
+    }
 
 
 # ------------------------------------------------------------ TRACKER
@@ -379,6 +547,7 @@ class BallTracker:
         self.velocity_x = self.velocity_y = 0.0
         self.filtered_x = self.filtered_y = None
         self.last_seen = 0
+        self.trail = []
 
     def update(self, ball):
         now = time.perf_counter()
@@ -401,7 +570,6 @@ class BallTracker:
         if self.previous_x is not None and self.previous_time is not None:
             dt = now - self.previous_time
             if dt > 0.001:
-                # Real physical velocity based on detection delta
                 raw_vx = (x - self.previous_x) / dt
                 raw_vy = (y - self.previous_y) / dt
                 self.velocity_x = 0.20 * self.velocity_x + 0.80 * raw_vx
@@ -409,6 +577,9 @@ class BallTracker:
         self.filtered_x, self.filtered_y = fx, fy
         self.previous_x, self.previous_y, self.previous_time = x, y, now
         self.last_seen = 0
+        self.trail.append([int(round(fx)), int(round(fy))])
+        if len(self.trail) > 20:
+            self.trail.pop(0)
         return {**ball, "x": fx, "y": fy, "vx": round(self.velocity_x, 1), "vy": round(self.velocity_y, 1)}
 
     def predict(self, t=None):
@@ -420,18 +591,25 @@ class BallTracker:
         return (self.filtered_x + dx, self.filtered_y + dy)
 
 
-def calculate_pan_tilt(bx, by, fw, fh):
+def calculate_pan_tilt(bx, by, fw, fh, vx=0.0, vy=0.0, prev_pan=None, prev_tilt=None):
     ex = bx / fw - TARGET_X
     ey = by / fh - TARGET_Y
-    pan = 0 if abs(ex) < DEAD_ZONE_X else int(ex * PAN_GAIN)
-    tilt = 0 if abs(ey) < DEAD_ZONE_Y else int(ey * TILT_GAIN)
+    # Optional derivative velocity damping reduces overshoot on fast mounts
+    dvx = (float(vx) / max(1.0, fw)) * MOTOR_DAMPING
+    dvy = (float(vy) / max(1.0, fh)) * MOTOR_DAMPING
+    pan = 0 if abs(ex) < DEAD_ZONE_X else int((ex + dvx) * PAN_GAIN)
+    tilt = 0 if abs(ey) < DEAD_ZONE_Y else int((ey + dvy) * TILT_GAIN)
     pan = max(-MAX_PAN_SPEED, min(MAX_PAN_SPEED, pan))
     tilt = max(-MAX_TILT_SPEED, min(MAX_TILT_SPEED, tilt))
     if PAN_REVERSE:
         pan = -pan
     if TILT_REVERSE:
         tilt = -tilt
-    return pan, tilt
+    if prev_pan is not None and MOTOR_SLEW_STEP > 0:
+        pan = max(prev_pan - MOTOR_SLEW_STEP, min(prev_pan + MOTOR_SLEW_STEP, pan))
+    if prev_tilt is not None and MOTOR_SLEW_STEP > 0:
+        tilt = max(prev_tilt - MOTOR_SLEW_STEP, min(prev_tilt + MOTOR_SLEW_STEP, tilt))
+    return int(pan), int(tilt)
 
 
 def calculate_zoom(bx, by, fw, fh, center_weight=0.5, max_zoom=3.0, min_zoom=1.0):
@@ -463,7 +641,7 @@ def calculate_zoom(bx, by, fw, fh, center_weight=0.5, max_zoom=3.0, min_zoom=1.0
 
 # ------------------------------------------------------------ CAMERA
 class CameraReader:
-    """Latest-frame reader with automatic reconnect for network/USB/Pi cameras."""
+    """Latest-frame reader with automatic reconnect for network/USB/Pi/video-test sources."""
 
     def __init__(self, config):
         self.config = dict(config or {})
@@ -477,12 +655,19 @@ class CameraReader:
         self.connected = False
         self.error = None
         self._restart = threading.Event()
+        # Video-test inspection controls (Phase 6)
+        self.video_paused = False
+        self.video_step = False
+        self.video_seek_idx = None
+        self.video_frame_idx = 0
+        self.video_total_frames = 0
+        self.video_fps = 25.0
 
     def update_config(self, config):
         new_config = dict(config or self.config)
         old = dict(self.config)
         self.config = new_config
-        keys = ("camera_type", "camera_device", "camera_name", "rtsp_url", "resolution", "fps")
+        keys = ("camera_type", "camera_device", "camera_name", "rtsp_url", "resolution", "fps", "video_source", "video_loop")
         if self.running and any(old.get(k) != new_config.get(k) for k in keys):
             self._restart.set()
 
@@ -600,7 +785,29 @@ class CameraReader:
     def _open(self):
         cfg = self.config
         ctype = str(cfg.get("camera_type") or "network").lower()
-        if ctype in ("android", "phone"):
+        if ctype == "video_test":
+            src = str(cfg.get("video_source") or "").strip()
+            if not src:
+                self.error = "No video test source configured"
+                return None
+            log(f"Opening video test source: {src[:120]}")
+            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG) if src.startswith(("http://", "https://")) else cv2.VideoCapture(src)
+            if not cap.isOpened():
+                self._release_capture(cap)
+                cap = cv2.VideoCapture(src)
+            if not cap.isOpened():
+                self.error = "Cannot decode video test source"
+                return None
+            try:
+                self.video_total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+                fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+                self.video_fps = fps_v if 5.0 <= fps_v <= 120.0 else 25.0
+                self.video_frame_idx = 0
+            except Exception:
+                self.video_total_frames = 0
+                self.video_fps = 25.0
+            return cap
+        elif ctype in ("android", "phone"):
             # Minimize FFmpeg/OpenCV internal buffering for low-latency phone loopback
             if not os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"):
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
@@ -783,6 +990,23 @@ class CameraReader:
                 self.error = "Waiting for first camera frame"
                 fails = 0
 
+            ctype = str(self.config.get("camera_type") or "network").lower()
+            if ctype == "video_test":
+                if self.video_seek_idx is not None and hasattr(self.cap, "set"):
+                    try:
+                        target_idx = max(0, int(self.video_seek_idx))
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                        self.video_frame_idx = target_idx
+                    except Exception:
+                        pass
+                    self.video_seek_idx = None
+                    self.video_step = True
+                if self.video_paused and not self.video_step:
+                    time.sleep(0.03)
+                    continue
+                self.video_step = False
+
+            t_read0 = time.perf_counter()
             try:
                 if hasattr(self.cap, "capture_array"):
                     frame = self.cap.capture_array()
@@ -795,6 +1019,18 @@ class CameraReader:
                 ok, frame = False, None
                 self.error = f"Camera read error: {exc}"
             if not ok or frame is None:
+                if ctype == "video_test" and self.cap is not None:
+                    if self.config.get("video_loop", True):
+                        try:
+                            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            self.video_frame_idx = 0
+                            continue
+                        except Exception:
+                            pass
+                    else:
+                        self.video_paused = True
+                        time.sleep(0.05)
+                        continue
                 fails += 1
                 if fails >= 30:
                     self.connected = False
@@ -807,6 +1043,12 @@ class CameraReader:
                     fails = 0
                 time.sleep(0.01)
                 continue
+
+            if ctype == "video_test":
+                self.video_frame_idx += 1
+                pace = (1.0 / max(5.0, self.video_fps)) - (time.perf_counter() - t_read0)
+                if pace > 0.002:
+                    time.sleep(min(pace, 0.1))
 
             was_connected = self.connected
             fails = 0
@@ -823,6 +1065,15 @@ class CameraReader:
         with self.lock:
             if self.frame is None or time.time() - self.frame_time > 2.0:
                 return False, None, self.frame_id
+            return True, self.frame.copy(), self.frame_id
+
+    def read_if_new(self, last_frame_id):
+        """Return a copied frame only when frame_id advanced, avoiding idle memcpy overhead."""
+        with self.lock:
+            if self.frame is None or time.time() - self.frame_time > 2.0:
+                return False, None, self.frame_id
+            if self.frame_id == last_frame_id:
+                return True, None, self.frame_id
             return True, self.frame.copy(), self.frame_id
 
     def stop(self):
@@ -1047,28 +1298,34 @@ def main():
         controller = PanTiltController(SERIAL_PORT, SERIAL_BAUDRATE,
                                        USE_SERIAL if motor_driver == "serial" else False)
     camera = None
+    camera_lock = threading.RLock()
     tracker = BallTracker()
+    static_fp = StaticFalsePositiveTracker()
     state = {"tracking": False, "camera": False, "reload": False, "auto_zoom": False}
+    follow_engaged = False
 
     def ensure_camera():
         nonlocal camera
-        if camera is None:
-            camera = CameraReader(runtime_config()).start()
-        else:
-            camera.update_config(runtime_config())
-            if not camera.running:
-                camera.start()
-        return camera
+        with camera_lock:
+            cur_cfg = runtime_config()
+            if camera is None:
+                camera = CameraReader(cur_cfg).start()
+            else:
+                camera.update_config(cur_cfg)
+                if not camera.running:
+                    camera.start()
+            return camera
 
     def stop_camera():
         nonlocal camera
-        if camera is not None:
-            camera.stop()
-            camera = None
+        with camera_lock:
+            if camera is not None:
+                camera.stop()
+                camera = None
 
     def on_command(msg):
         global DEVICE
-        nonlocal camera, cfg
+        nonlocal camera, cfg, follow_engaged
         cmd = msg.get("command") or msg.get("type")
         log(f"Command: {cmd}")
         if cmd == "start_camera":
@@ -1077,7 +1334,9 @@ def main():
         elif cmd == "stop_camera":
             state["tracking"] = False
             state["camera"] = False
+            follow_engaged = False
             tracker.reset()
+            static_fp.reset()
             controller.stop()
             stop_camera()
         elif cmd == "start_tracking":
@@ -1093,19 +1352,23 @@ def main():
                 return
             state["camera"] = True
             state["tracking"] = True
+            follow_engaged = False
             ensure_camera()
             tracker.reset()
+            static_fp.reset()
             log("🎯 Ball tracking started")
             pub.publish(status_msg(camera, detector, state, inference_fps, cam_fps, 0, pub))
         elif cmd == "stop_tracking":
             state["tracking"] = False
+            follow_engaged = False
             tracker.reset()
+            static_fp.reset()
             controller.stop()
             # Keep camera alive for Live Preview.
         elif cmd == "restart_camera":
             state["camera"] = True
-            ensure_camera()
-            camera.restart()
+            cam = ensure_camera()
+            cam.restart()
         elif cmd in ("reload_model", "reload_config"):
             state["reload"] = True
         elif cmd == "enable_auto_zoom":
@@ -1127,6 +1390,23 @@ def main():
                 controller.return_to_home()
             log("🏠 Returning camera rotation to fixed cricket pitch")
             pub.publish({"type": "status", "message": "🏠 Returning to cricket pitch"})
+        elif cmd == "video_pause":
+            with camera_lock:
+                if camera is not None:
+                    camera.video_paused = True
+        elif cmd == "video_resume":
+            with camera_lock:
+                if camera is not None:
+                    camera.video_paused = False
+        elif cmd == "video_step":
+            with camera_lock:
+                if camera is not None:
+                    camera.video_paused = True
+                    camera.video_step = True
+        elif cmd == "video_seek":
+            with camera_lock:
+                if camera is not None and msg.get("frame") is not None:
+                    camera.video_seek_idx = int(msg["frame"])
 
     pub = Publisher(BACKEND_WS_URL, on_command)
 
@@ -1152,7 +1432,11 @@ def main():
     last_camera_frame_time = None
     out_of_pitch_since = 0.0
     stationary_since = 0.0
-    follow_engaged = False
+    last_pan_cmd = 0
+    last_tilt_cmd = 0
+    motor_latency_ms = 0.0
+    last_zoom_sig = None
+    test_stats = {"frames": 0, "detected": 0, "missed": 0, "low_conf_rejected": 0, "red": 0, "white": 0}
 
     # Background inference worker keeps live camera preview & broadcast at full
     # camera FPS even when CPU YOLO inference takes 150-400ms (e.g. on Android).
@@ -1197,16 +1481,25 @@ def main():
             if state["reload"]:
                 state["reload"] = False
                 cfg = runtime_config()
+                desired_device = str(cfg.get("ai_device") or DEVICE).upper()
                 AUTO_CAMERA_TRACK = bool(cfg.get("auto_camera_track", AUTO_CAMERA_TRACK))
                 MIN_TRACK_CONFIDENCE = float(cfg.get("min_track_confidence", MIN_TRACK_CONFIDENCE))
                 AI_MAX_FPS = max(5, int(cfg.get("ai_max_fps", AI_MAX_FPS)))
+                if desired_device != DEVICE:
+                    DEVICE = desired_device
                 detector.load(cfg.get("model_path") or MODEL_PATH)
+                static_fp.reset()
+                test_stats = {"frames": 0, "detected": 0, "missed": 0, "low_conf_rejected": 0, "red": 0, "white": 0}
+                with camera_lock:
+                    if camera is not None:
+                        camera.update_config(cfg)
                 log("Model reloaded" if detector.ready else f"AI OFFLINE: {detector.error}")
 
             # Camera owns the preview lifecycle. Tracking is an independent mode
             # running on the same decoded frames.
             if not state["camera"]:
                 ball = None
+                last_pan_cmd = last_tilt_cmd = 0
                 controller.stop()
                 now = time.perf_counter()
                 if now - last_status >= 1.0:
@@ -1215,19 +1508,20 @@ def main():
                 time.sleep(0.08)
                 continue
 
-            camera = ensure_camera()
-            ok, frame, frame_id = camera.read()
+            cam = ensure_camera()
+            ok, frame, frame_id = cam.read_if_new(last_processed_frame_id)
             if not ok:
                 if last_cam_state is not False:
-                    log(f"CAMERA OFFLINE: {camera.error or 'no frames'}")
+                    log(f"CAMERA OFFLINE: {cam.error or 'no frames'}")
                     last_cam_state = False
                 ball = None
                 tracker.update(None)
+                last_pan_cmd = last_tilt_cmd = 0
                 controller.stop()
                 now = time.perf_counter()
                 if now - last_status >= 1.0:
                     last_status = now
-                    pub.publish(status_msg(camera, detector, state, 0, 0, 0, pub))
+                    pub.publish(status_msg(cam, detector, state, 0, 0, 0, pub))
                 time.sleep(0.03)
                 continue
 
@@ -1238,16 +1532,16 @@ def main():
             # CameraReader exposes a monotonically increasing frame id. Never
             # process the same decoded frame repeatedly; doing so inflated the
             # displayed FPS into impossible values and wasted CPU.
-            if frame_id == last_processed_frame_id:
-                time.sleep(0.001)
+            if frame is None or frame_id == last_processed_frame_id:
+                time.sleep(0.002)
                 continue
             last_processed_frame_id = frame_id
+            is_video_test = str(cam.config.get("camera_type") or "").lower() == "video_test"
 
             h, w = frame.shape[:2]
             frame_number += 1
             fps_counter += 1
             now = time.perf_counter()
-            t_frame = now
             if last_camera_frame_time is not None:
                 dt_frame = now - last_camera_frame_time
                 if dt_frame > 0:
@@ -1261,7 +1555,7 @@ def main():
                     with inf_lock:
                         if inf_pending["frame"] is None:
                             inf_pending["frame"] = frame.copy()
-                            inf_pending["frame_time"] = camera.frame_time
+                            inf_pending["frame_time"] = cam.frame_time
                             last_inference_at = now
                             inf_event.set()
                 with inf_lock:
@@ -1276,17 +1570,41 @@ def main():
             else:
                 detections = []
 
-            ball = select_best_ball(detections, w, h, tracker.filtered_x, tracker.filtered_y)
-            tracker.update(ball)
-            if ball is not None:
+            raw_ball = select_best_ball(detections, w, h, tracker.filtered_x, tracker.filtered_y, frame=frame, static_fp=static_fp)
+            if raw_ball is not None and float(raw_ball.get("confidence", 0.0)) < MIN_TRACK_CONFIDENCE:
+                if state["tracking"]:
+                    test_stats["low_conf_rejected"] += 1
+                ball = None
+            else:
+                ball = raw_ball
+
+            tracked = tracker.update(ball)
+            if tracked is not None:
+                ball = tracked
                 last_detection_ts = time.time()
+
+            if state["tracking"]:
+                test_stats["frames"] += 1
+                if ball is not None:
+                    test_stats["detected"] += 1
+                    c_lbl = ball.get("ball_color")
+                    if c_lbl in ("red", "white"):
+                        test_stats[c_lbl] += 1
+                else:
+                    test_stats["missed"] += 1
 
             predicted = tracker.predict()
             cx, cy = predicted if predicted is not None else ((ball["x"], ball["y"]) if ball is not None else (None, None))
 
-            if (state["tracking"] and AUTO_CAMERA_TRACK and cx is not None
-            and tracker.last_seen <= MAX_LOST_FRAMES
-            and (ball is None or float(ball.get("confidence", 0)) >= MIN_TRACK_CONFIDENCE)):
+            if is_video_test:
+                # Video / YouTube testing MUST NOT send commands to physical camera/motor
+                follow_engaged = bool(ball is not None)
+                last_pan_cmd = last_tilt_cmd = 0
+                controller.stop()
+                zoom = calculate_zoom(cx, cy, w, h) if cx is not None else 1.0
+            elif (state["tracking"] and AUTO_CAMERA_TRACK and cx is not None
+                  and tracker.last_seen <= MAX_LOST_FRAMES
+                  and (ball is None or float(ball.get("confidence", 0)) >= MIN_TRACK_CONFIDENCE)):
                 nx, ny = cx / max(1, w), cy / max(1, h)
                 in_pitch_zone = abs(nx - 0.5) <= 0.20 and abs(ny - 0.5) <= 0.25
                 ball_speed = (tracker.velocity_x ** 2 + tracker.velocity_y ** 2) ** 0.5
@@ -1303,8 +1621,12 @@ def main():
                             follow_engaged = True
                             stationary_since = 0.0
                 else:
-                    # Stage 3: Dead-ball detection (stopped/settled) -> return to pitch
-                    if ball_speed < max(10.0, w * 0.01):
+                    # Stage 3: Ego-motion compensated dead-ball check.
+                    # While motors are actively panning, apparent screen speed is reduced;
+                    # only count stationary time when ball settled inside dead-zone or motors stopped.
+                    motors_active = abs(last_pan_cmd) > 5 or abs(last_tilt_cmd) > 5
+                    settled_near_center = abs(nx - TARGET_X) <= DEAD_ZONE_X and abs(ny - TARGET_Y) <= DEAD_ZONE_Y
+                    if ball_speed < max(10.0, w * 0.01) and (not motors_active or settled_near_center):
                         if stationary_since == 0.0:
                             stationary_since = now
                         elif (now - stationary_since) >= 1.2:
@@ -1315,27 +1637,43 @@ def main():
                         stationary_since = 0.0
 
                 if follow_engaged:
-                    pan, tilt = calculate_pan_tilt(cx, cy, w, h)
+                    t_m0 = time.perf_counter()
+                    pan, tilt = calculate_pan_tilt(
+                        cx, cy, w, h,
+                        vx=tracker.velocity_x, vy=tracker.velocity_y,
+                        prev_pan=last_pan_cmd, prev_tilt=last_tilt_cmd,
+                    )
                     controller.send(pan, tilt)
+                    motor_latency_ms = round((time.perf_counter() - t_m0) * 1000.0, 3)
+                    last_pan_cmd, last_tilt_cmd = pan, tilt
                     zoom = calculate_zoom(cx, cy, w, h)
-                    pub.publish({"type": "zoom", "zoom_factor": zoom, "ball_x": cx, "ball_y": cy})
                 else:
+                    last_pan_cmd = last_tilt_cmd = 0
                     if hasattr(controller, "return_to_home"):
                         controller.return_to_home()
                     else:
                         controller.stop()
                     zoom = 1.0
-                    pub.publish({"type": "zoom", "zoom_factor": 1.0, "ball_x": None, "ball_y": None})
             else:
                 out_of_pitch_since = 0.0
                 stationary_since = 0.0
                 follow_engaged = False
+                last_pan_cmd = last_tilt_cmd = 0
                 if hasattr(controller, "return_to_home"):
                     controller.return_to_home()
                 else:
                     controller.stop()
                 zoom = 1.0
-                pub.publish({"type": "zoom", "zoom_factor": 1.0, "ball_x": None, "ball_y": None})
+
+            zoom_sig = (follow_engaged, round(zoom, 2), cx is not None)
+            if zoom_sig != last_zoom_sig:
+                last_zoom_sig = zoom_sig
+                pub.publish({
+                    "type": "zoom",
+                    "zoom_factor": zoom,
+                    "ball_x": cx if follow_engaged else None,
+                    "ball_y": cy if follow_engaged else None,
+                })
 
             recent = inference_times[-30:]
             avg = sum(recent) / len(recent) if recent else 0
@@ -1348,7 +1686,10 @@ def main():
                     "detected": True, "confidence": round(ball["confidence"], 3),
                     "x": int(ball["x"]), "y": int(ball["y"]), "box": list(ball["box"]),
                     "vx": ball.get("vx", 0.0), "vy": ball.get("vy", 0.0),
+                    "ball_color": ball.get("ball_color", "unknown"),
+                    "trail": list(tracker.trail),
                     "frame_width": w, "frame_height": h, "fps": round(inference_fps, 1),
+                    "inference_ms": round(avg * 1000, 1),
                     "motor_target_x": round(w * TARGET_X, 1), "motor_target_y": round(h * TARGET_Y, 1),
                     "zoom_factor": zoom, "shot_active": follow_engaged,
                 })
@@ -1370,8 +1711,10 @@ def main():
                 cam_fps = camera_fps_ema if camera_fps_ema > 0 else (fps_counter / (now - last_print) if now > last_print else 0)
                 last_status = now
                 lat = (sum(latencies[-30:]) / len(latencies[-30:]) * 1000 if latencies else 0)
-                pub.publish(status_msg(camera, detector, state, inference_fps, cam_fps, lat, pub,
-                                       ball, last_detection_ts, w, h, avg * 1000))
+                pub.publish(status_msg(cam, detector, state, inference_fps, cam_fps, lat, pub,
+                                       ball, last_detection_ts, w, h, avg * 1000,
+                                       pan_cmd=last_pan_cmd, tilt_cmd=last_tilt_cmd,
+                                       motor_latency_ms=motor_latency_ms, test_stats=test_stats))
 
             if SHOW_DEBUG_WINDOW:
                 draw_ball(frame, ball)
@@ -1408,12 +1751,15 @@ def main():
 
 
 def status_msg(camera, detector, state, fps, cam_fps, latency_ms, pub,
-               ball=None, last_ts=None, w=0, h=0, inference_ms=0):
+               ball=None, last_ts=None, w=0, h=0, inference_ms=0,
+               pan_cmd=0, tilt_cmd=0, motor_latency_ms=0.0, test_stats=None):
     cam_connected = bool(camera and camera.connected)
     cam_error = camera.error if camera else ("Tracking stopped" if not state["tracking"] else "Camera not started")
+    ctype = str((camera.config or {}).get("camera_type") or "network").lower() if camera else "network"
     return {
         "type": "status", "timestamp": time.time(),
         "camera": "CONNECTED" if cam_connected else "OFFLINE",
+        "camera_type": ctype,
         "camera_error": cam_error,
         "model": "READY" if detector.ready else "OFFLINE",
         "model_error": detector.error,
@@ -1421,11 +1767,14 @@ def status_msg(camera, detector, state, fps, cam_fps, latency_ms, pub,
         "openvino": detector.ov_version,
         "tracking": bool(state["tracking"]),
         "camera_running": bool(camera and camera.running),
-        "motor": "FOLLOWING" if state["tracking"] and ball is not None else "STOPPED",
+        "motor": "DISABLED (VIDEO TEST)" if ctype == "video_test" else ("FOLLOWING" if state["tracking"] and ball is not None else "STOPPED"),
+        "pan_cmd": int(pan_cmd), "tilt_cmd": int(tilt_cmd),
+        "motor_latency_ms": float(motor_latency_ms),
         "fps": round(fps, 1), "camera_fps": round(cam_fps, 1),
         "latency_ms": round(latency_ms, 1),
         "inference_ms": round(inference_ms, 1),
         "detected": ball is not None,
+        "ball_color": ball.get("ball_color") if ball else None,
         "confidence": round(ball["confidence"], 3) if ball else None,
         "x": int(ball["x"]) if ball else None,
         "y": int(ball["y"]) if ball else None,
@@ -1434,6 +1783,10 @@ def status_msg(camera, detector, state, fps, cam_fps, latency_ms, pub,
         "auto_camera_track": bool(AUTO_CAMERA_TRACK),
         "auto_zoom": bool(state.get("auto_zoom", False)),
         "min_track_confidence": round(float(MIN_TRACK_CONFIDENCE), 3),
+        "video_paused": bool(getattr(camera, "video_paused", False)) if ctype == "video_test" else False,
+        "video_frame_idx": int(getattr(camera, "video_frame_idx", 0)) if ctype == "video_test" else 0,
+        "video_total_frames": int(getattr(camera, "video_total_frames", 0)) if ctype == "video_test" else 0,
+        "test_stats": dict(test_stats) if test_stats else None,
         "system": system_metrics(),
     }
 

@@ -1,54 +1,68 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${ROOT_DIR}"
 
-REQ_CHECK="import fastapi, uvicorn, httpx, dotenv, playwright, psutil, websocket, cv2, numpy, ultralytics, serial"
+REQ_CHECK="import fastapi, uvicorn, httpx, dotenv, playwright, psutil, websocket, cv2, numpy, ultralytics, serial, yt_dlp"
+VENV_DIR="${ROOT_DIR}/.venv"
 
-VENV_PY=""
-if [ -n "${VIRTUAL_ENV:-}" ]; then
-  if [ -f "${VIRTUAL_ENV}/Scripts/python.exe" ] && "${VIRTUAL_ENV}/Scripts/python.exe" -c "${REQ_CHECK}" >/dev/null 2>&1; then
-    VENV_PY="${VIRTUAL_ENV}/Scripts/python.exe"
-  elif [ -f "${VIRTUAL_ENV}/bin/python" ] && "${VIRTUAL_ENV}/bin/python" -c "${REQ_CHECK}" >/dev/null 2>&1; then
-    VENV_PY="${VIRTUAL_ENV}/bin/python"
+_resolve_venv_py() {
+  if [ -f "${VENV_DIR}/Scripts/python.exe" ]; then
+    echo "${VENV_DIR}/Scripts/python.exe"
+  elif [ -f "${VENV_DIR}/bin/python" ]; then
+    echo "${VENV_DIR}/bin/python"
   fi
-fi
+}
+
+VENV_PY="$(_resolve_venv_py || true)"
 
 if [ -z "${VENV_PY}" ]; then
-  if [ -f ".venv/Scripts/python.exe" ]; then
-    VENV_PY=".venv/Scripts/python.exe"
-  elif [ -f ".venv/bin/python" ]; then
-    VENV_PY=".venv/bin/python"
+  echo "===================================================================="
+  echo "🚀 Creating project virtual environment (.venv)..."
+  echo "===================================================================="
+  if command -v py >/dev/null 2>&1; then
+    py -3.14 -m venv "${VENV_DIR}" 2>/dev/null || py -3 -m venv "${VENV_DIR}" 2>/dev/null || py -m venv "${VENV_DIR}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m venv "${VENV_DIR}"
+  else
+    python -m venv "${VENV_DIR}"
+  fi
+  VENV_PY="$(_resolve_venv_py || true)"
+  if [ -z "${VENV_PY}" ]; then
+    echo "❌ Virtual environment creation failed."
+    exit 1
   fi
 fi
 
-if [ -z "${VENV_PY}" ] || ! "${VENV_PY}" -c "${REQ_CHECK}" >/dev/null 2>&1; then
-  echo "===================================================================="
-  echo "🚀 Virtual environment or dependencies missing. Installing..."
-  echo "===================================================================="
-  if [ -z "${VENV_PY}" ]; then
-    if command -v py >/dev/null 2>&1; then
-      py -3.14 -m venv .venv 2>/dev/null || py -3 -m venv .venv 2>/dev/null || py -m venv .venv
-    elif command -v python3 >/dev/null 2>&1; then
-      python3 -m venv .venv
-    else
-      python -m venv .venv
-    fi
-    if [ -f ".venv/Scripts/python.exe" ]; then
-      VENV_PY=".venv/Scripts/python.exe"
-    elif [ -f ".venv/bin/python" ]; then
-      VENV_PY=".venv/bin/python"
-    else
-      echo "Virtual environment creation failed."
-      exit 1
-    fi
-  fi
+# Always activate project .venv in PATH/VIRTUAL_ENV for all child processes
+export VIRTUAL_ENV="${VENV_DIR}"
+if [ -d "${VENV_DIR}/Scripts" ]; then
+  export PATH="${VENV_DIR}/Scripts:${PATH}"
+elif [ -d "${VENV_DIR}/bin" ]; then
+  export PATH="${VENV_DIR}/bin:${PATH}"
+fi
 
+STAMP_FILE="${VENV_DIR}/.requirements.stamp"
+REQ_HASH="$("${VENV_PY}" -c "import hashlib, pathlib; h=hashlib.sha256(); [h.update(pathlib.Path(f).read_bytes()) for f in ('requirements.txt','ai/requirements.txt') if pathlib.Path(f).exists()]; print(h.hexdigest())" 2>/dev/null || echo "")"
+OLD_HASH=""
+if [ -f "${STAMP_FILE}" ]; then
+  OLD_HASH="$(cat "${STAMP_FILE}" 2>/dev/null || echo "")"
+fi
+
+if ! "${VENV_PY}" -c "${REQ_CHECK}" >/dev/null 2>&1 || [ -z "${REQ_HASH}" ] || [ "${REQ_HASH}" != "${OLD_HASH}" ]; then
+  echo "===================================================================="
+  echo "📦 Installing / syncing virtual environment dependencies..."
+  echo "===================================================================="
+  "${VENV_PY}" -m pip --version >/dev/null 2>&1 || "${VENV_PY}" -m ensurepip --upgrade || true
   "${VENV_PY}" -m pip install --upgrade pip setuptools wheel
   "${VENV_PY}" -m pip install -r requirements.txt
   "${VENV_PY}" -m pip install -r ai/requirements.txt
-  echo "✅ Dependencies installed."
+  "${VENV_PY}" -c "${REQ_CHECK}"
+  if [ -n "${REQ_HASH}" ]; then
+    printf '%s\n' "${REQ_HASH}" > "${STAMP_FILE}"
+  fi
+  echo "✅ All dependencies installed in ${VENV_DIR}."
 fi
 
 [ -f .env ] || cp .env.example .env

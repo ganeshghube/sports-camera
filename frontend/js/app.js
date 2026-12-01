@@ -164,7 +164,7 @@
   /** Realtime ball-tracking socket with auto-reconnect. */
   CL.tracker = function ({ onStatus, onDetection, onZoom, onFrame, onError, onState }) {
     let ws, retry = 500, closed = false;
-    const api = { send: (cmd) => ws && ws.readyState === 1 && ws.send(JSON.stringify({ command: cmd })), close() { closed = true; ws && ws.close(); } };
+    const api = { send: (cmd, extra) => ws && ws.readyState === 1 && ws.send(JSON.stringify({ command: cmd, ...(extra || {}) })), close() { closed = true; ws && ws.close(); } };
     (function open() {
       ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ball-tracking-ui`);
       ws.binaryType = "blob";

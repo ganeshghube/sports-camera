@@ -489,7 +489,10 @@ def build_router(store, require_user, current_user, log, root: Path,
             if k in body:
                 s[k] = body[k]
         if body.get("rtsp_url"):
-            s["rtsp_url"] = str(body["rtsp_url"]).strip()
+            incoming_rtsp = str(body["rtsp_url"]).strip()
+            existing_rtsp = str(s.get("rtsp_url") or "")
+            if not ("***" in incoming_rtsp and incoming_rtsp == _redact_url(existing_rtsp)):
+                s["rtsp_url"] = incoming_rtsp
         dest = s.setdefault("dest", {})
         for name, cfg in (body.get("dest") or {}).items():
             if name not in DESTS:
@@ -792,7 +795,9 @@ def build_router(store, require_user, current_user, log, root: Path,
                 defaults = {"performance": 12000 if yres == "1080p" and fps == 60 else 10000,
                             "balanced": 14000 if yres == "1080p" and fps == 30 else 17000,
                             "quality": 17000}
-                video_k = max(3000, min(60000, int(s.get("youtube_bitrate_k", defaults.get(profile, 12000)))))
+                raw_cfg = kv_get("settings", {}) or {}
+                raw_bitrate = raw_cfg.get("youtube_bitrate_k") or os.environ.get("YOUTUBE_BITRATE_K")
+                video_k = max(3000, min(60000, int(raw_bitrate or defaults.get(profile, 12000))))
                 audio_k = max(64, min(384, int(s.get("youtube_audio_bitrate_k", 128))))
                 preset = "ultrafast"
             else:
@@ -1165,6 +1170,115 @@ def build_router(store, require_user, current_user, log, root: Path,
     async def camera_restart(user=Depends(require_user)):
         result = await camera_control("restart_camera")
         return result or camera_status_getter()
+
+    video_test_state = {"active": False, "saved_config": None, "temp_file": None, "title": None}
+
+    async def _activate_video_test(source: str, title: str, loop_video: bool = True):
+        runtime = root / "data" / "tracker_config.json"
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        existing = {}
+        try:
+            if runtime.exists():
+                existing = json.loads(runtime.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+        if not video_test_state["active"]:
+            video_test_state["saved_config"] = dict(existing) if existing else None
+        s = settings()
+        cfg = {
+            "camera_type": "video_test",
+            "camera_device": existing.get("camera_device", s.get("camera_device", 0)),
+            "camera_name": title,
+            "rtsp_url": existing.get("rtsp_url", s.get("rtsp_url", "")),
+            "resolution": existing.get("resolution", s.get("resolution", "1920x1080")),
+            "fps": int(existing.get("fps", s.get("fps", 30))),
+            "ai_device": existing.get("ai_device", s.get("ai_device", "AUTO")),
+            "model_path": existing.get("model_path") or os.environ.get("MODEL_PATH", "models/best.pt"),
+            "auto_camera_track": False,
+            "min_track_confidence": float(existing.get("min_track_confidence", s.get("min_track_confidence", 0.35))),
+            "ai_max_fps": int(existing.get("ai_max_fps", s.get("ai_max_fps", 20))),
+            "motor_driver": "none",
+            "video_source": source,
+            "video_loop": bool(loop_video),
+        }
+        runtime.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        video_test_state["active"] = True
+        video_test_state["title"] = title
+        await camera_control("reload_config")
+        await camera_control("start_tracking")
+        return {"ok": True, "title": title, "video_test": True}
+
+    @r.post("/api/camera/video-test/start")
+    async def video_test_start(request: Request, user=Depends(require_user)):
+        body = await request.json()
+        url = str(body.get("url") or "").strip()
+        if not url:
+            raise HTTPException(400, "Video or YouTube URL is required.")
+        if any(h in url.lower() for h in ("youtube.com/", "youtu.be/")):
+            try:
+                from backend.training_router import inspect_youtube_video
+            except ImportError:
+                from training_router import inspect_youtube_video
+            info = inspect_youtube_video(url)
+            if not info.get("ok"):
+                code = 501 if info.get("missing_dependency") else 422
+                raise HTTPException(code, info.get("error", "YouTube video cannot be accessed."))
+            return await _activate_video_test(info["stream_url"], info["title"], loop_video=bool(body.get("loop", True)))
+        p = Path(url)
+        if not p.exists():
+            raise HTTPException(404, "Local video file not found.")
+        return await _activate_video_test(str(p.resolve()), p.name, loop_video=bool(body.get("loop", True)))
+
+    @r.post("/api/camera/video-test/upload")
+    async def video_test_upload(request: Request, filename: str = "test_clip.mp4", user=Depends(require_user)):
+        import tempfile
+        body = await request.body()
+        if len(body) < 10_000:
+            raise HTTPException(400, "Uploaded video file is empty or invalid.")
+        if len(body) > 400 * 1024 * 1024:
+            raise HTTPException(413, "Video exceeds 400 MB limit.")
+        old_tmp = video_test_state.get("temp_file")
+        if old_tmp:
+            try:
+                Path(old_tmp).unlink(missing_ok=True)
+            except Exception:
+                pass
+        ext = Path(filename).suffix.lower() or ".mp4"
+        fd, tmp_path = tempfile.mkstemp(prefix="cl_vtest_", suffix=ext)
+        os.close(fd)
+        Path(tmp_path).write_bytes(body)
+        video_test_state["temp_file"] = tmp_path
+        return await _activate_video_test(tmp_path, Path(filename).name, loop_video=True)
+
+    @r.post("/api/camera/video-test/stop")
+    async def video_test_stop(user=Depends(require_user)):
+        try:
+            await camera_control("stop_camera")
+        except Exception:
+            pass
+        runtime = root / "data" / "tracker_config.json"
+        if video_test_state.get("saved_config") is not None:
+            runtime.write_text(json.dumps(video_test_state["saved_config"], indent=2), encoding="utf-8")
+        elif runtime.exists():
+            try:
+                cfg = json.loads(runtime.read_text(encoding="utf-8"))
+                cfg["camera_type"] = settings().get("camera_type", "network")
+                cfg.pop("video_source", None)
+                runtime.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        tmp = video_test_state.get("temp_file")
+        if tmp:
+            try:
+                Path(tmp).unlink(missing_ok=True)
+            except Exception:
+                pass
+        video_test_state.update({"active": False, "saved_config": None, "temp_file": None, "title": None})
+        try:
+            await camera_control("reload_config")
+        except Exception:
+            pass
+        return {"ok": True, "video_test": False}
 
     @r.get("/api/camera/mjpeg")
     def camera_mjpeg(user=Depends(require_user)):

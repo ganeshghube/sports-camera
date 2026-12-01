@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Train Ball Tracker — Cricket Live</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css">
 <style>
 :root{--navy:#1a3a5c;--navy2:#264a70;--red:#c41e3a;--green:#1a7a3c;--green2:#06d6a0;
 --gold:#d4920a;--bg:#eef1f5;--card:#fff;--border:#d1d9e0;--text:#1a2535;--text2:#4a5568;--muted:#8090a0;}
@@ -168,12 +169,22 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
     </div>
   </div>
 
+  <div class="card" style="margin-bottom:12px">
+    <div class="card-bd row" style="gap:8px;align-items:center">
+      <span style="font-weight:700">📺 YouTube Training Clip:</span>
+      <input class="in" id="ytTrainUrl" placeholder="https://www.youtube.com/watch?v=... (permitted public cricket clip)" style="flex:1;min-width:240px;padding:7px 10px;border:1px solid var(--border);border-radius:6px">
+      <button class="btn" id="ytCheckBtn" onclick="checkYoutubeTrain()">🔍 Check URL</button>
+      <button class="btn primary" id="ytImportBtn" onclick="importYoutubeClip()">⬇ Extract &amp; Auto-Label</button>
+      <span class="hint" id="ytTrainHint">Extracts frames &amp; queues red/white ball detections for review in Step 2.</span>
+    </div>
+  </div>
+
   <div class="grid2">
     <div class="card">
       <div class="card-hd">Live Camera Feed</div>
       <div class="card-bd" style="padding:0">
         <div class="feed-wrap">
-          <img id="liveFeed" src="/api/internal/raw-camera.mjpeg" alt="Camera feed"
+          <img id="liveFeed" src="/api/camera/mjpeg" alt="Camera feed"
                onerror="this.src='';this.style.minHeight='200px'">
           <div class="feed-overlay">
             <span class="badge" id="feedStatus" style="background:rgba(0,0,0,.6);color:#fff">Loading…</span>
@@ -181,7 +192,7 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
         </div>
         <div style="padding:10px" class="row">
           <span class="hint">Camera must be started in <a href="preview.html" style="color:var(--navy)">Live Preview</a> first</span>
-          <button class="btn" onclick="document.getElementById('liveFeed').src='/api/internal/raw-camera.mjpeg?t='+Date.now()">↺ Refresh</button>
+          <button class="btn" onclick="document.getElementById('liveFeed').src='/api/camera/mjpeg?t='+Date.now()">↺ Refresh</button>
         </div>
       </div>
     </div>
@@ -756,6 +767,47 @@ body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);font-
   canvas.addEventListener('touchstart', e => { e.preventDefault(); if (!currentFrame) return; isDrawing=true; [startX,startY]=canvasXY(e); currentBox=null; }, {passive:false});
   canvas.addEventListener('touchmove',  e => { e.preventDefault(); if (!isDrawing) return; const [x,y]=canvasXY(e); currentBox={x:Math.min(startX,x),y:Math.min(startY,y),w:Math.abs(x-startX),h:Math.abs(y-startY)}; redraw(); }, {passive:false});
   canvas.addEventListener('touchend',  finishBoxOrTap);
+
+  window.checkYoutubeTrain = async () => {
+    const url = (document.getElementById('ytTrainUrl')?.value || '').trim();
+    const hint = document.getElementById('ytTrainHint');
+    const btn = document.getElementById('ytCheckBtn');
+    if (!url) { CL.toast('Paste a YouTube URL first.', true); return; }
+    try {
+      btn.disabled = true;
+      hint.textContent = 'Checking YouTube video accessibility…';
+      const r = await CL.api('/api/training/youtube/check', { method: 'POST', body: { url } });
+      hint.textContent = `✅ Accessible: ${r.title} (${r.duration || 0}s)`;
+      CL.toast(`✅ Ready: ${r.title}`);
+    } catch (e) {
+      hint.textContent = '⚠️ ' + e.message;
+      CL.toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.importYoutubeClip = async () => {
+    const url = (document.getElementById('ytTrainUrl')?.value || '').trim();
+    const hint = document.getElementById('ytTrainHint');
+    const btn = document.getElementById('ytImportBtn');
+    if (!url) { CL.toast('Paste a YouTube URL first.', true); return; }
+    try {
+      btn.disabled = true;
+      btn.textContent = '⏳ Extracting & Auto-Labeling…';
+      hint.textContent = 'Downloading permitted clip & running ball detector…';
+      const r = await CL.api('/api/training/youtube/import', { method: 'POST', body: { url, max_frames: 40, include_negatives: true } });
+      hint.textContent = `✅ "${r.title}": ${r.extracted} frames, ${r.labeled} ball labels (red=${r.red || 0}, white=${r.white || 0}), ${r.negatives || 0} negatives queued for Step 2 review.`;
+      CL.toast(`📺 Imported ${r.extracted} frames (${r.labeled} auto-labeled)`);
+      await loadFrames();
+    } catch (e) {
+      hint.textContent = '⚠️ ' + e.message;
+      CL.toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⬇ Extract & Auto-Label';
+    }
+  };
 
   window.importVideoClip = async (file) => {
     if (!file) return;
