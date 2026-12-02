@@ -379,6 +379,7 @@ class Tracking:
     def __init__(self):
         self.tracker = None
         self.loop = None
+        self.camera_requested = False
         self.uis = set()
         self.frame_uis = set()
         self.status = {
@@ -410,6 +411,12 @@ async def _send_tracker_command(command: str):
     ws = tr.tracker
     if ws is None:
         raise HTTPException(409, "Vision service is not running. Start the application with: python run.py")
+    if command in ("start_camera", "start_tracking", "restart_camera"):
+        tr.camera_requested = True
+        tr.status = {**tr.status, "camera_running": True}
+    elif command == "stop_camera":
+        tr.camera_requested = False
+        tr.status = {**tr.status, "camera_running": False, "tracking": False}
     try:
         await ws.send_json({"command": command})
     except Exception as exc:
@@ -568,11 +575,13 @@ async def ws_tracker(ws: WebSocket):
             except Exception:
                 continue
             if msg.get("type") == "status":
+                if isinstance(msg.get("camera_running"), bool):
+                    tr.camera_requested = msg["camera_running"]
                 tr.status = {**tr.status, **msg, "ai_connected": True}
                 await _broadcast(tr.status)
             elif msg.get("type") == "ball_detection":
                 tr.last_detection = msg
-                tr.status = {**tr.status, **msg, "ai_connected": True}
+                tr.status = {**tr.status, **msg, "type": "status", "ai_connected": True}
                 await _broadcast(msg)
             elif msg.get("type") == "zoom":
                 await _broadcast(msg)
@@ -581,7 +590,14 @@ async def ws_tracker(ws: WebSocket):
     finally:
         if tr.tracker is ws:
             tr.tracker = None
-            tr.status = {**tr.status, "ai_connected": False, "camera": "OFFLINE", "camera_running": False, "tracking": False}
+            # Preserve camera_running if the camera was started and tracker is transiently reconnecting
+            tr.status = {
+                **tr.status,
+                "ai_connected": False,
+                "camera": "OFFLINE" if not tr.camera_requested else tr.status.get("camera", "STARTING"),
+                "camera_running": bool(tr.camera_requested),
+                "tracking": False,
+            }
             await _broadcast(tr.status)
         log("Ball tracker disconnected")
 
@@ -602,6 +618,12 @@ async def ws_tracker_ui(ws: WebSocket):
                 if not store.session_user(ws.cookies.get(COOKIE)):
                     await ws.send_json({"type": "error", "error": "Not authenticated"})
                     continue
+                if cmd in ("start_camera", "start_tracking", "restart_camera"):
+                    tr.camera_requested = True
+                    tr.status = {**tr.status, "camera_running": True}
+                elif cmd == "stop_camera":
+                    tr.camera_requested = False
+                    tr.status = {**tr.status, "camera_running": False, "tracking": False}
                 if cmd == "enable_auto_zoom":
                     tr.status["auto_zoom"] = True
                     await _broadcast({"type": "status", "auto_zoom": True})

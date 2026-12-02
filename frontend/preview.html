@@ -140,9 +140,16 @@
   let autoZoom=false;
   let currentZoom=1.0, targetZoom=1.0;
   let currentOriginX=50, currentOriginY=50, targetOriginX=50, targetOriginY=50;
-  let detection=null, lastFrameW=0, lastFrameH=0, lastDetectionAt=0;
+  let detection=null, lastFrameW=0, lastFrameH=0, lastDetectionAt=0, lastDetectionPerf=0;
   let outOfPitchSince=0;
   let lastZoomTime=performance.now();
+  let canvasDirty=false, lastViewportTransform="", lastViewportOrigin="";
+  let lastZoomHudText="", lastZoomHudClass="", lastZoomStatusText="";
+  let lastBallHudText="", lastBallHudClass="", lastConfText="";
+  let mjpegRetryTimer=null;
+  let disconnectGraceTimer=null;
+  let userStoppedCamera=false;
+
   const zoomSpeedModes = [
     { label: "Slow (0.6x)", mult: 0.6 },
     { label: "Normal (1.0x)", mult: 1.0 },
@@ -158,22 +165,54 @@
   renderZoomSpeedBtn();
   const tc=$("trackCanvas"), tctx=tc.getContext("2d");
 
+  function setZoomHud(text, cls, statusText){
+    if(text !== lastZoomHudText){ lastZoomHudText = text; $("zoomHud").textContent = text; }
+    if(cls !== lastZoomHudClass){ lastZoomHudClass = cls; $("zoomHud").className = cls; }
+    if(statusText !== lastZoomStatusText){ lastZoomStatusText = statusText; $("zoomStatus").textContent = statusText; }
+  }
+
+  function setBallHud(hudText, hudCls, confText){
+    if(hudText !== lastBallHudText){ lastBallHudText = hudText; $("ballHud").textContent = hudText; }
+    if(hudCls !== lastBallHudClass){ lastBallHudClass = hudCls; $("ballHud").className = hudCls; }
+    if(confText !== lastConfText){ lastConfText = confText; $("confidence").textContent = confText; }
+  }
+
   function setAutoZoomUI(on){
     autoZoom=!!on;
     $("autoZoomBtn").textContent=autoZoom?"🔍 Auto Zoom: ON":"🔍 Auto Zoom: OFF";
     $("autoZoomBtn").className=autoZoom?"btn big-control zoom-active":"btn big-control";
   }
 
-  function updateZoom(){
-    const now = performance.now();
-    const dt = Math.max(0.001, Math.min((now - lastZoomTime) / 1000, 0.1));
-    lastZoomTime = now;
+  function getExtrapolatedBall(nowPerf){
+    if(!detection || !lastFrameW || !lastFrameH) return null;
+    const ageMs = Date.now() - lastDetectionAt;
+    if(ageMs > 1400) return null;
+    const dt = Math.max(0, Math.min((nowPerf - lastDetectionPerf) / 1000, 0.12));
+    const vx = Number(detection.vx || 0);
+    const vy = Number(detection.vy || 0);
+    const dx = vx * dt;
+    const dy = vy * dt;
+    return {
+      x: detection.x + dx,
+      y: detection.y + dy,
+      dx,
+      dy,
+      ageMs
+    };
+  }
 
-    const hasBall = detection && lastFrameW && lastFrameH && (Date.now()-lastDetectionAt < 1400);
-    if(autoZoom && hasBall){
-      const nx = detection.x / lastFrameW;
-      const ny = detection.y / lastFrameH;
-      const inPitchZone = Math.abs(nx - 0.5) <= 0.20 && Math.abs(ny - 0.5) <= 0.25;
+  function updateZoom(nowPerf){
+    const dt = Math.max(0.001, Math.min((nowPerf - lastZoomTime) / 1000, 0.1));
+    lastZoomTime = nowPerf;
+
+    const ext = autoZoom ? getExtrapolatedBall(nowPerf) : null;
+    if(autoZoom && ext){
+      const leadSec = 0.08;
+      const vx = Number(detection.vx || 0);
+      const vy = Number(detection.vy || 0);
+      const nx = (ext.x + vx * leadSec) / lastFrameW;
+      const ny = (ext.y + vy * leadSec) / lastFrameH;
+      const inPitchZone = Math.abs((ext.x / lastFrameW) - 0.5) <= 0.20 && Math.abs((ext.y / lastFrameH) - 0.5) <= 0.25;
       const nowMs = Date.now();
       let zoomActive = false;
 
@@ -184,7 +223,7 @@
         outOfPitchSince = 0;
       } else {
         if(!outOfPitchSince) outOfPitchSince = nowMs;
-        if(nowMs - outOfPitchSince >= 200 || currentZoom > 1.08){
+        if(nowMs - outOfPitchSince >= 180 || currentZoom > 1.08){
           zoomActive = true;
         }
       }
@@ -192,22 +231,23 @@
       if(zoomActive){
         const zFactor = detection.zoom_factor ? Math.max(1.4, Math.min(3.0, Number(detection.zoom_factor))) : 2.2;
         targetZoom = zFactor;
-        const clampedX = Math.max(12, Math.min(88, nx * 100));
-        const clampedY = Math.max(12, Math.min(88, ny * 100));
-        // Follow ball promptly
-        if(Math.abs(clampedX - targetOriginX) > 1.0) targetOriginX = clampedX;
-        if(Math.abs(clampedY - targetOriginY) > 1.0) targetOriginY = clampedY;
+        targetOriginX = Math.max(12, Math.min(88, nx * 100));
+        targetOriginY = Math.max(12, Math.min(88, ny * 100));
 
-        $("zoomHud").textContent = `ZOOM: ${currentZoom.toFixed(1)}x • TRACKING`;
-        $("zoomHud").className = "hud-pill good";
-        $("zoomStatus").textContent = `ON (${currentZoom.toFixed(1)}x)`;
+        setZoomHud(
+          `ZOOM: ${currentZoom.toFixed(1)}x • TRACKING`,
+          "hud-pill good",
+          `ON (${currentZoom.toFixed(1)}x)`
+        );
       } else {
         targetZoom = 1.0;
         targetOriginX = 50;
         targetOriginY = 50;
-        $("zoomHud").textContent = inPitchZone ? "ZOOM: 1.0x • PITCH STEADY" : "ZOOM: 1.0x • HOLD";
-        $("zoomHud").className = "hud-pill good";
-        $("zoomStatus").textContent = "STEADY (1.0x)";
+        setZoomHud(
+          inPitchZone ? "ZOOM: 1.0x • PITCH STEADY" : "ZOOM: 1.0x • HOLD",
+          "hud-pill good",
+          "STEADY (1.0x)"
+        );
       }
     } else {
       outOfPitchSince = 0;
@@ -215,62 +255,83 @@
       targetOriginX = 50;
       targetOriginY = 50;
       if(autoZoom){
-        $("zoomHud").textContent = `ZOOM: ${currentZoom.toFixed(1)}x • SEARCHING`;
-        $("zoomHud").className = "hud-pill warn";
-        $("zoomStatus").textContent = `SEARCHING (${currentZoom.toFixed(1)}x)`;
+        setZoomHud(
+          `ZOOM: ${currentZoom.toFixed(1)}x • SEARCHING`,
+          "hud-pill warn",
+          `SEARCHING (${currentZoom.toFixed(1)}x)`
+        );
       } else {
-        $("zoomHud").textContent = "ZOOM: 1.0x";
-        $("zoomHud").className = "hud-pill";
-        $("zoomStatus").textContent = "OFF (1.0x)";
+        setZoomHud("ZOOM: 1.0x", "hud-pill", "OFF (1.0x)");
       }
     }
 
-    // Dynamic agile zoom & pan:
-    const maxZoomRate = 0.15;
-    const maxPanRate = 8.4;
-    const ease = 0.021;
     const spd = zoomSpeedModes[zoomSpeedIdx].mult;
+    const zoomAlpha = 1 - Math.exp(-4.2 * spd * dt);
+    const panAlpha = 1 - Math.exp(-7.5 * spd * dt);
 
-    const maxZoomStep = maxZoomRate * spd * 3.5 * dt;
-    const zoomDiff = targetZoom - currentZoom;
-    const zoomStep = Math.sign(zoomDiff) * Math.min(Math.abs(zoomDiff) * (ease * spd * 3.5 * 60 * dt), maxZoomStep);
-    currentZoom += zoomStep;
-
-    const maxPanStep = maxPanRate * spd * 4.0 * dt;
-    const panDiffX = targetOriginX - currentOriginX;
-    const panStepX = Math.sign(panDiffX) * Math.min(Math.abs(panDiffX) * (ease * spd * 4.0 * 60 * dt), maxPanStep);
-    currentOriginX += panStepX;
-
-    const panDiffY = targetOriginY - currentOriginY;
-    const panStepY = Math.sign(panDiffY) * Math.min(Math.abs(panDiffY) * (ease * spd * 4.0 * 60 * dt), maxPanStep);
-    currentOriginY += panStepY;
+    currentZoom += (targetZoom - currentZoom) * zoomAlpha;
+    currentOriginX += (targetOriginX - currentOriginX) * panAlpha;
+    currentOriginY += (targetOriginY - currentOriginY) * panAlpha;
 
     const vp = $("previewViewport");
     if(vp){
+      let nextOrigin, nextTransform;
       if(Math.abs(currentZoom - 1.0) < 0.005 && targetZoom === 1.0){
         currentZoom = 1.0;
-        vp.style.transformOrigin = "50% 50%";
-        vp.style.transform = "none";
+        currentOriginX = 50;
+        currentOriginY = 50;
+        nextOrigin = "50% 50%";
+        nextTransform = "none";
       } else {
-        vp.style.transformOrigin = `${currentOriginX.toFixed(1)}% ${currentOriginY.toFixed(1)}%`;
-        vp.style.transform = `scale(${currentZoom.toFixed(3)})`;
+        nextOrigin = `${currentOriginX.toFixed(2)}% ${currentOriginY.toFixed(2)}%`;
+        nextTransform = `scale(${currentZoom.toFixed(3)})`;
+      }
+      if(nextOrigin !== lastViewportOrigin){
+        lastViewportOrigin = nextOrigin;
+        vp.style.transformOrigin = nextOrigin;
+      }
+      if(nextTransform !== lastViewportTransform){
+        lastViewportTransform = nextTransform;
+        vp.style.transform = nextTransform;
       }
     }
   }
 
-  function frameLoop(){
-    updateZoom();
-    drawTracking();
+  function frameLoop(nowPerf){
+    updateZoom(nowPerf);
+    drawTracking(nowPerf);
     requestAnimationFrame(frameLoop);
   }
   requestAnimationFrame(frameLoop);
 
   let ws=CL.tracker({
     onStatus:m=>{
-      camera=!!m.camera_running;
+      const runningVal = typeof m.camera_running === "boolean" ? m.camera_running : null;
+      const transientAiDrop = m.ai_connected === false && camera && !userStoppedCamera;
+      // Do not immediately wipe an active live video preview during a brief AI tracker WebSocket reconnect
+      if(transientAiDrop){
+        if(!disconnectGraceTimer){
+          disconnectGraceTimer = setTimeout(() => {
+            disconnectGraceTimer = null;
+            if(!userStoppedCamera){
+              camera = false;
+              setCameraUI({ camera_running: false, ai_connected: false, camera: "OFFLINE" }, false);
+            }
+          }, 5000);
+        }
+      } else {
+        if(disconnectGraceTimer){ clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+        if(runningVal !== null){
+          camera = runningVal;
+        } else if(m.camera === "CONNECTED" || m.detected === true || m.camera_type === "video_test"){
+          camera = true;
+        }
+      }
       const isVideoTest = m.camera_type === "video_test";
-      $("stopVideoTestBtn").style.display = isVideoTest ? "" : "none";
-      $("videoInspectControls").style.display = isVideoTest ? "inline-flex" : "none";
+      if(m.camera_type){
+        $("stopVideoTestBtn").style.display = isVideoTest ? "" : "none";
+        $("videoInspectControls").style.display = isVideoTest ? "inline-flex" : "none";
+      }
       if (isVideoTest) {
         $("vPauseBtn").textContent = m.video_paused ? "▶ Resume" : "⏸ Pause";
         $("vFramePos").textContent = `${m.video_frame_idx || 0} / ${m.video_total_frames || "?"}`;
@@ -287,34 +348,54 @@
       if(m.detected){
         detection = Object.assign({}, detection || {}, m);
         lastDetectionAt = Date.now();
+        lastDetectionPerf = performance.now();
       } else if(Date.now()-lastDetectionAt>1400) detection=null;
-      drawTracking();
-      tracking=!!m.tracking;
-      setCameraUI(m); setTrackingUI(m);
+      drawTracking(performance.now());
+      if(typeof m.tracking === "boolean"){
+        tracking = m.tracking;
+      }
+      setCameraUI(m, camera);
+      setTrackingUI(m, tracking);
       if(typeof m.auto_zoom === "boolean" && m.auto_zoom !== autoZoom){
         setAutoZoomUI(m.auto_zoom);
       }
       if(m.detected){
         const cTag = m.ball_color && m.ball_color !== "unknown" ? ` • ${m.ball_color.toUpperCase()}` : "";
-        $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`;
-        $("confidence").textContent=Math.round((m.confidence||0)*100)+"%"+cTag;
-        $("ballHud").className="hud-pill good";
-      }else{
-        $("ballHud").textContent=tracking ? "BALL: SEARCHING" : "BALL: NOT DETECTED";
-        $("confidence").textContent="—";
-        $("ballHud").className="hud-pill warn";
+        setBallHud(
+          `BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`,
+          "hud-pill good",
+          Math.round((m.confidence||0)*100)+"%"+cTag
+        );
+      }else if(typeof m.detected === "boolean"){
+        setBallHud(
+          tracking ? "BALL: SEARCHING" : "BALL: NOT DETECTED",
+          "hud-pill warn",
+          "—"
+        );
       }
       if(m.message) show(m.message);
       if(m.frame_width) $("resolution").textContent=`${m.frame_width}×${m.frame_height}`;
     },
     onDetection:m=>{
-      detection=m; lastDetectionAt=Date.now();
+      camera = true;
+      userStoppedCamera = false;
+      if(disconnectGraceTimer){ clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+      detection=m;
+      lastDetectionAt=Date.now();
+      lastDetectionPerf=performance.now();
       if(m.frame_width){lastFrameW=m.frame_width;lastFrameH=m.frame_height||lastFrameH;}
+      if(!frameStarted){
+        $("cameraFrame").src="/api/camera/mjpeg?t=" + Date.now();
+        frameStarted=true;
+      }
+      $("empty").style.display="none";
       const cTag = m.ball_color && m.ball_color !== "unknown" ? ` • ${m.ball_color.toUpperCase()}` : "";
-      $("ballHud").textContent=`BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`;
-      $("confidence").textContent=Math.round((m.confidence||0)*100)+"%"+cTag;
-      $("ballHud").className="hud-pill good";
-      drawTracking();
+      setBallHud(
+        `BALL: ${Math.round((m.confidence||0)*100)}%${cTag} • X ${m.x} Y ${m.y}`,
+        "hud-pill good",
+        Math.round((m.confidence||0)*100)+"%"+cTag
+      );
+      drawTracking(lastDetectionPerf);
     },
     onZoom:m=>{
       if(m.zoom_factor && m.ball_x !== null && detection){
@@ -326,40 +407,74 @@
 
   function show(t,err=false){$("message").textContent=t;$("message").style.color=err?"var(--red)":"var(--muted)";}
 
-  // Draws ONLY a clean green box on the ball (no trail, outline, brackets, label or crosshair).
-  function drawTracking(){
+  function drawTracking(nowPerf){
     const cw = tc.clientWidth || tc.offsetWidth || 640;
     const ch = tc.clientHeight || tc.offsetHeight || 360;
     const d = window.devicePixelRatio || 1;
     const targetW = Math.max(1, Math.round(cw * d));
     const targetH = Math.max(1, Math.round(ch * d));
-    if(tc.width !== targetW || tc.height !== targetH){
+    const resized = (tc.width !== targetW || tc.height !== targetH);
+    if(resized){
       tc.width = targetW;
       tc.height = targetH;
+      canvasDirty = true;
     }
-    tctx.setTransform(d,0,0,d,0,0);
-    tctx.clearRect(0,0,cw,ch);
 
     const frameW = lastFrameW || $("cameraFrame").naturalWidth || 1280;
     const frameH = lastFrameH || $("cameraFrame").naturalHeight || 720;
-    if(!detection || Date.now()-lastDetectionAt>1500) return;
+    const ageMs = Date.now() - lastDetectionAt;
+    if(!detection || ageMs > 1500 || detection.preview_has_box){
+      if(canvasDirty){
+        tctx.setTransform(d,0,0,d,0,0);
+        tctx.clearRect(0,0,cw,ch);
+        canvasDirty = false;
+      }
+      return;
+    }
+
+    tctx.setTransform(d,0,0,d,0,0);
+    tctx.clearRect(0,0,cw,ch);
+    canvasDirty = true;
 
     const scale=Math.min(cw/frameW,ch/frameH);
     const ox=(cw-frameW*scale)/2, oy=(ch-frameH*scale)/2;
 
-    // Box straight from the tracker (it already predicts between detections)
+    const tRef = typeof nowPerf === "number" ? nowPerf : performance.now();
+    const dt = Math.max(0, Math.min((tRef - lastDetectionPerf) / 1000, 0.12));
+    const dx = Number(detection.vx || 0) * dt;
+    const dy = Number(detection.vy || 0) * dt;
+
     const b = detection.box || [detection.x-16, detection.y-16, detection.x+16, detection.y+16];
-    const cxp = ox + ((b[0]+b[2])/2)*scale, cyp = oy + ((b[1]+b[3])/2)*scale;
+    const cxp = ox + (((b[0]+b[2])/2) + dx)*scale;
+    const cyp = oy + (((b[1]+b[3])/2) + dy)*scale;
     const bw = Math.max(14,(b[2]-b[0])*scale), bh = Math.max(14,(b[3]-b[1])*scale);
 
     tctx.strokeStyle = "#00ff00";
     tctx.lineWidth = 2;
     tctx.strokeRect(cxp - bw/2, cyp - bh/2, bw, bh);
   }
-  window.addEventListener("resize",drawTracking);
+  window.addEventListener("resize",()=>drawTracking(performance.now()));
 
-  function setCameraUI(m){
-    const running=!!m.camera_running, connected=m.camera==="CONNECTED";
+  $("cameraFrame").onload = () => {
+    if(camera){
+      frameStarted = true;
+      $("empty").style.display = "none";
+    }
+  };
+
+  $("cameraFrame").onerror = () => {
+    if(!camera) return;
+    clearTimeout(mjpegRetryTimer);
+    mjpegRetryTimer = setTimeout(() => {
+      if(camera){
+        $("cameraFrame").src = "/api/camera/mjpeg?t=" + Date.now();
+      }
+    }, 800);
+  };
+
+  function setCameraUI(m, isRunning){
+    const running = typeof isRunning === "boolean" ? isRunning : !!m.camera_running;
+    const connected = m.camera === "CONNECTED";
     const camErr = m.camera_error || "";
     if(connected){
       $("camStatus").textContent = "CONNECTED";
@@ -370,7 +485,7 @@
         $("camStatus").textContent = "OFFLINE (" + (camErr.length > 25 ? camErr.slice(0, 25) + "…" : camErr) + ")";
         $("camHud").textContent = "CAMERA: NO SIGNAL";
         $("camHud").className = "hud-pill warn";
-      } else {
+      } else if(m.camera){
         $("camStatus").textContent = "STARTING";
         $("camHud").textContent = "CAMERA: STARTING";
         $("camHud").className = "hud-pill";
@@ -387,11 +502,15 @@
     const emptyMain = $("emptyMain") || $("empty");
     const emptySub = $("emptySub");
     if(running && !frameStarted){
-      $("cameraFrame").src="/api/camera/mjpeg";
+      $("cameraFrame").src="/api/camera/mjpeg?t=" + Date.now();
       frameStarted=true;
       $("empty").style.display="none";
     }
+    if(running && connected){
+      $("empty").style.display="none";
+    }
     if(!running){
+      clearTimeout(mjpegRetryTimer);
       $("cameraFrame").removeAttribute("src");
       frameStarted=false;
       $("empty").style.display="";
@@ -404,8 +523,8 @@
     }
   }
 
-  function setTrackingUI(m){
-    tracking=!!m.tracking;
+  function setTrackingUI(m, isTracking){
+    tracking = typeof isTracking === "boolean" ? isTracking : !!m.tracking;
     $("trackingStatus").textContent=tracking?"ACTIVE":m.ai_connected?"READY":"OFFLINE";
     $("trackHud").textContent=tracking?"TRACKING: ON":"TRACKING: OFF";
     $("trackHud").className="hud-pill "+(tracking?"live":"");
@@ -415,7 +534,20 @@
 
   $("cameraBtn").onclick=async()=>{
     try{
-      if(camera){await CL.api("/api/camera/stop",{method:"POST"});show("Camera stopping…")} else {await CL.api("/api/camera/start",{method:"POST"});show("Camera starting…")}
+      if(camera){
+        userStoppedCamera = true;
+        await CL.api("/api/camera/stop",{method:"POST"});
+        show("Camera stopping…");
+      } else {
+        userStoppedCamera = false;
+        await CL.api("/api/camera/start",{method:"POST"});
+        camera = true;
+        frameStarted = false;
+        $("cameraFrame").src = "/api/camera/mjpeg?t=" + Date.now();
+        frameStarted = true;
+        $("empty").style.display = "none";
+        show("Camera starting…");
+      }
     }catch(e){show(e.message,true)}
   };
 
@@ -434,8 +566,10 @@
 
   $("restartCamBtn").onclick=async()=>{
     try{
+      userStoppedCamera = false;
       show("Restarting camera feed…");
       await CL.api("/api/camera/restart",{method:"POST"});
+      frameStarted=false;
       CL.toast("Camera feed restarted!");
       show("Camera feed restarted successfully");
     }catch(e){show("Camera restart failed: "+e.message,true)}
@@ -494,6 +628,12 @@
       $("ytTestBtn").disabled = true;
       show("Validating YouTube URL & starting shared tracker…");
       const r = await CL.api("/api/camera/video-test/start", { method: "POST", body: { url } });
+      userStoppedCamera = false;
+      camera = true;
+      frameStarted = false;
+      $("cameraFrame").src = "/api/camera/mjpeg?t=" + Date.now();
+      frameStarted = true;
+      $("empty").style.display = "none";
       show(`Testing "${r.title}" (motors disabled)`);
       CL.toast(`▶ Video test started: ${r.title}`);
     } catch (e) {
@@ -516,6 +656,12 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Video test upload failed");
+      userStoppedCamera = false;
+      camera = true;
+      frameStarted = false;
+      $("cameraFrame").src = "/api/camera/mjpeg?t=" + Date.now();
+      frameStarted = true;
+      $("empty").style.display = "none";
       show(`Testing "${data.title}" (motors disabled)`);
       CL.toast(`▶ Video test started: ${data.title}`);
     } catch (e) {
@@ -567,7 +713,7 @@
       $("camAiLatency").textContent=cam.latency_ms==null?"—":`${cam.latency_ms} ms (AI: ${cam.inference_ms ?? "—"} ms)`;
       $("aiFpsHealth").textContent=cam.fps??"—";
       $("motorHealth").textContent=cam.motor||"STOPPED";
-      ytLive=["LIVE","STARTING"].includes(yd.status); 
+      ytLive=["LIVE","STARTING"].includes(yd.status);
       $("ytStatus").textContent=s.destinations.youtube.status;
       $("streamHud").textContent=ytLive?"YOUTUBE: LIVE":"YOUTUBE: OFF";
       $("streamHud").className="hud-pill "+(ytLive?"live":"");

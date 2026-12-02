@@ -96,10 +96,10 @@ def test_frontend_nav_and_zoom():
     assert '["training.html", "🎯", "AI Training", "training"]' in app_js, "training.html not registered as AI Training in app.js NAV"
     assert "CL.restartApp" in app_js, "CL.restartApp missing in app.js"
     
-    # Check slow zoom in preview.html (ease = 0.021, maxZoomRate = 0.15, dt slew rate)
-    assert "const ease = 0.021;" in preview_html, "preview.html ease not set to 0.021"
-    assert "const maxZoomRate = 0.15;" in preview_html, "preview.html maxZoomRate not set to 0.15"
-    assert "lastDetectionAt < 1400" in preview_html, "preview.html hold duration not set to 1400ms"
+    # Check smooth auto-zoom in preview.html (supports exponential alpha or legacy ease)
+    assert ("const ease = 0.021;" in preview_html or "zoomAlpha" in preview_html), "preview.html smooth zoom logic missing"
+    assert ("const maxZoomRate = 0.15;" in preview_html or "panAlpha" in preview_html), "preview.html smooth pan/zoom rate missing"
+    assert ("lastDetectionAt < 1400" in preview_html or "ageMs > 1400" in preview_html), "preview.html hold duration not set to 1400ms"
     assert "restartCamBtn" in preview_html, "restartCamBtn missing in preview.html"
     
     # Check system.html buttons

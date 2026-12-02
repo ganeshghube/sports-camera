@@ -1,5 +1,96 @@
 [
   {
+    "timestamp": "2026-12-02 09:45:13",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-02 09:40:41",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:48:48",
+    "model_file": "uploaded:weights.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:37:48",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:35:08",
+    "model_file": "uploaded:weights.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:34:00",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:33:41",
+    "model_file": "uploaded:weights.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:24:31",
+    "model_file": "uploaded:weights.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:24:01",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:23:06",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:11:19",
+    "model_file": "uploaded:weights.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:05:24",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
+    "timestamp": "2026-12-01 22:01:11",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 0
+  },
+  {
     "timestamp": "2026-12-01 20:46:17",
     "model_file": "uploaded:CBDbest.pt",
     "mAP50": null,

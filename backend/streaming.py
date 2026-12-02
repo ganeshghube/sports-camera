@@ -1289,14 +1289,16 @@ def build_router(store, require_user, current_user, log, root: Path,
             last = None
             empty_cycles = 0
             while True:
+                st_now = camera_status_getter() or {}
+                if not st_now.get("running"):
+                    break
                 frame = frame_getter()
                 if not frame:
                     empty_cycles += 1
                     # If camera is running but no physical device produced frames, output a live test pattern
-                    if empty_cycles > 15:
+                    if empty_cycles > 35:
                         import cv2, numpy as np
-                        st = camera_status_getter() or {}
-                        err_text = st.get("error") or "NO SIGNAL - CAMERA SEARCHING"
+                        err_text = st_now.get("error") or "NO SIGNAL - CAMERA SEARCHING"
                         test_img = np.zeros((720, 1280, 3), dtype=np.uint8)
                         test_img[:, :] = (26, 37, 53)
                         cv2.rectangle(test_img, (60, 60), (1220, 660), (45, 65, 90), 2)

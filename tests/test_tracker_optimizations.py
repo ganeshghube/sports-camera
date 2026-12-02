@@ -101,3 +101,15 @@ def test_video_test_disables_motors_and_system_backup_creates_parents():
     assert "DISABLED (VIDEO TEST)" in bt_src
     sys_src = Path("backend/system.py").read_text(encoding="utf-8")
     assert "(backup / rel).parent.mkdir(parents=True, exist_ok=True)" in sys_src
+
+
+def test_live_preview_stability_against_transient_tracker_disconnects():
+    bt_src = Path("ai/ball_tracker.py").read_text(encoding="utf-8")
+    assert "ws.settimeout(2.0)" in bt_src
+    assert "websocket.WebSocketTimeoutException" in bt_src
+    srv_src = Path("backend/server.py").read_text(encoding="utf-8")
+    assert "self.camera_requested = False" in srv_src
+    assert '"camera_running": bool(tr.camera_requested)' in srv_src
+    prev_src = Path("frontend/preview.html").read_text(encoding="utf-8")
+    assert "transientAiDrop" in prev_src
+    assert "disconnectGraceTimer" in prev_src
