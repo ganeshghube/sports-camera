@@ -168,22 +168,22 @@ def build_router(store, require_user, current_user, log, root: Path,
                 target_cx = 0.5
                 target_cy = 0.5
 
-            # Fast, agile zoom & pan matching preview.html
+            # Smooth broadcast zoom & pan matching preview.html
             dt = max(0.001, min(now - float(zoom_state.get("last_time", now) or now), 0.1))
             zoom_state["last_time"] = now
 
-            max_zoom_step = 0.75 * dt
+            max_zoom_step = 0.40 * dt
             zoom_diff = target_zoom - zoom_state["current_zoom"]
-            zoom_step = (1.0 if zoom_diff >= 0 else -1.0) * min(abs(zoom_diff) * (0.075 * 60 * dt), max_zoom_step)
+            zoom_step = (1.0 if zoom_diff >= 0 else -1.0) * min(abs(zoom_diff) * (0.04 * 60 * dt), max_zoom_step)
             zoom_state["current_zoom"] += zoom_step
 
-            max_pan_step = 0.45 * dt
+            max_pan_step = 0.25 * dt
             cx_diff = target_cx - zoom_state["current_cx"]
-            cx_step = (1.0 if cx_diff >= 0 else -1.0) * min(abs(cx_diff) * (0.075 * 60 * dt), max_pan_step)
+            cx_step = (1.0 if cx_diff >= 0 else -1.0) * min(abs(cx_diff) * (0.04 * 60 * dt), max_pan_step)
             zoom_state["current_cx"] += cx_step
 
             cy_diff = target_cy - zoom_state["current_cy"]
-            cy_step = (1.0 if cy_diff >= 0 else -1.0) * min(abs(cy_diff) * (0.075 * 60 * dt), max_pan_step)
+            cy_step = (1.0 if cy_diff >= 0 else -1.0) * min(abs(cy_diff) * (0.04 * 60 * dt), max_pan_step)
             zoom_state["current_cy"] += cy_step
 
             zoomed = False

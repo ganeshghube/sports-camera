@@ -74,23 +74,23 @@ html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background
       targetOriginY = 50;
     }
 
-    // Dynamic responsive auto-zoom:
+    // Smooth broadcast auto-zoom:
     const maxZoomRate = 0.15;
     const maxPanRate = 8.4;
     const ease = 0.021;
 
-    const maxZoomStep = maxZoomRate * 3.5 * dt;
+    const maxZoomStep = maxZoomRate * 2.0 * dt;
     const zoomDiff = targetZoom - currentZoom;
-    const zoomStep = Math.sign(zoomDiff) * Math.min(Math.abs(zoomDiff) * (ease * 3.5 * 60 * dt), maxZoomStep);
+    const zoomStep = Math.sign(zoomDiff) * Math.min(Math.abs(zoomDiff) * (ease * 2.0 * 60 * dt), maxZoomStep);
     currentZoom += zoomStep;
 
-    const maxPanStep = maxPanRate * 4.0 * dt;
+    const maxPanStep = maxPanRate * 2.2 * dt;
     const panDiffX = targetOriginX - currentOriginX;
-    const panStepX = Math.sign(panDiffX) * Math.min(Math.abs(panDiffX) * (ease * 4.0 * 60 * dt), maxPanStep);
+    const panStepX = Math.sign(panDiffX) * Math.min(Math.abs(panDiffX) * (ease * 2.2 * 60 * dt), maxPanStep);
     currentOriginX += panStepX;
 
     const panDiffY = targetOriginY - currentOriginY;
-    const panStepY = Math.sign(panDiffY) * Math.min(Math.abs(panDiffY) * (ease * 4.0 * 60 * dt), maxPanStep);
+    const panStepY = Math.sign(panDiffY) * Math.min(Math.abs(panDiffY) * (ease * 2.2 * 60 * dt), maxPanStep);
     currentOriginY += panStepY;
 
     if (vp) {

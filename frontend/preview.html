@@ -151,12 +151,12 @@
   let userStoppedCamera=false;
 
   const zoomSpeedModes = [
+    { label: "Ultra Slow (0.35x)", mult: 0.35 },
     { label: "Slow (0.6x)", mult: 0.6 },
     { label: "Normal (1.0x)", mult: 1.0 },
-    { label: "Fast (2.5x)", mult: 2.5 },
-    { label: "High Speed (5.0x)", mult: 5.0 },
+    { label: "Fast (1.5x)", mult: 1.5 },
   ];
-  let zoomSpeedIdx = Math.max(0, Math.min(zoomSpeedModes.length - 1, Number(localStorage.getItem("cl_zoom_speed_idx") ?? 2)));
+  let zoomSpeedIdx = Math.max(0, Math.min(zoomSpeedModes.length - 1, Number(localStorage.getItem("cl_zoom_speed_idx_v2") ?? 1)));
   function renderZoomSpeedBtn(){
     const m = zoomSpeedModes[zoomSpeedIdx];
     const b = $("zoomSpeedBtn");
@@ -266,12 +266,17 @@
     }
 
     const spd = zoomSpeedModes[zoomSpeedIdx].mult;
-    const zoomAlpha = 1 - Math.exp(-4.2 * spd * dt);
-    const panAlpha = 1 - Math.exp(-7.5 * spd * dt);
+    const zoomAlpha = 1 - Math.exp(-0.9 * spd * dt);
+    const panAlpha = 1 - Math.exp(-1.6 * spd * dt);
+    const maxZoomStep = 0.35 * spd * dt;
+    const maxPanStep = 14.0 * spd * dt;
 
-    currentZoom += (targetZoom - currentZoom) * zoomAlpha;
-    currentOriginX += (targetOriginX - currentOriginX) * panAlpha;
-    currentOriginY += (targetOriginY - currentOriginY) * panAlpha;
+    const dz = (targetZoom - currentZoom) * zoomAlpha;
+    currentZoom += Math.sign(dz) * Math.min(Math.abs(dz), maxZoomStep);
+    const dxOrig = (targetOriginX - currentOriginX) * panAlpha;
+    const dyOrig = (targetOriginY - currentOriginY) * panAlpha;
+    currentOriginX += Math.sign(dxOrig) * Math.min(Math.abs(dxOrig), maxPanStep);
+    currentOriginY += Math.sign(dyOrig) * Math.min(Math.abs(dyOrig), maxPanStep);
 
     const vp = $("previewViewport");
     if(vp){
@@ -616,7 +621,7 @@
 
   $("zoomSpeedBtn").onclick=()=>{
     zoomSpeedIdx = (zoomSpeedIdx + 1) % zoomSpeedModes.length;
-    localStorage.setItem("cl_zoom_speed_idx", String(zoomSpeedIdx));
+    localStorage.setItem("cl_zoom_speed_idx_v2", String(zoomSpeedIdx));
     renderZoomSpeedBtn();
     show("Auto Zoom speed set to " + zoomSpeedModes[zoomSpeedIdx].label);
   };

@@ -1,5 +1,40 @@
 [
   {
+    "timestamp": "2026-12-07 12:57:53",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 5625
+  },
+  {
+    "timestamp": "2026-12-07 12:08:12",
+    "model_file": "uploaded:yolov8s.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 5259
+  },
+  {
+    "timestamp": "2026-12-07 10:49:25",
+    "model_file": "uploaded:CBDbest.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 5025
+  },
+  {
+    "timestamp": "2026-12-07 10:47:12",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 5012
+  },
+  {
+    "timestamp": "2026-12-07 10:46:58",
+    "model_file": "uploaded:best.pt",
+    "mAP50": null,
+    "mAP50_95": null,
+    "total_frames": 5011
+  },
+  {
     "timestamp": "2026-12-04 12:12:28",
     "model_file": "uploaded:yolov8_4k.pt",
     "mAP50": null,
@@ -313,40 +348,5 @@
     "mAP50": 0.7723,
     "mAP50_95": 0.4272,
     "total_frames": 71
-  },
-  {
-    "timestamp": "2026-11-26 18:01:18",
-    "model_file": "C:\\00_Ganesh\\sports-camera\\runs\\detect\\cricket_train_1795714029\\weights\\best.pt",
-    "mAP50": 0.7723,
-    "mAP50_95": 0.4272,
-    "total_frames": 70
-  },
-  {
-    "timestamp": "2026-11-26 18:01:16",
-    "model_file": "C:\\00_Ganesh\\sports-camera\\runs\\detect\\cricket_train_1795714029\\weights\\best.pt",
-    "mAP50": 0.7723,
-    "mAP50_95": 0.4272,
-    "total_frames": 70
-  },
-  {
-    "timestamp": "2026-11-26 17:18:07",
-    "model_file": "C:\\00_Ganesh\\sports-camera\\runs\\detect\\cricket_train_1795713083\\weights\\best.pt",
-    "mAP50": null,
-    "mAP50_95": null,
-    "total_frames": 20
-  },
-  {
-    "timestamp": "2026-11-26 17:17:37",
-    "model_file": "C:\\00_Ganesh\\sports-camera\\runs\\detect\\cricket_train_1795713083\\weights\\best.pt",
-    "mAP50": null,
-    "mAP50_95": null,
-    "total_frames": 20
-  },
-  {
-    "timestamp": "2026-11-26 17:10:06",
-    "model_file": "C:\\00_Ganesh\\sports-camera\\runs\\detect\\cricket_train_1795712668\\weights\\best.pt",
-    "mAP50": null,
-    "mAP50_95": null,
-    "total_frames": 20
   }
 ]
