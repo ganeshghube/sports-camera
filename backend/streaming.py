@@ -1312,11 +1312,10 @@ def build_router(store, require_user, current_user, log, root: Path,
                     continue
                 empty_cycles = 0
                 if frame == last:
-                    time.sleep(0.02)
+                    time.sleep(0.01)
                     continue
                 last = frame
                 yield b"--frame\r\nContent-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n" + frame + b"\r\n"
-                time.sleep(0.01)
 
         return StreamingResponse(stream(), media_type="multipart/x-mixed-replace; boundary=frame")
 

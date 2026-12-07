@@ -147,7 +147,7 @@ def main():
             copy_paste = 0.0,
             # Save settings
             save       = True,
-            save_period = 10,
+            save_period = -1,          # do not save 100-250MB intermediate epoch*.pt files
             project    = str(ROOT / "runs" / "detect"),
             exist_ok   = True,
             verbose    = True,
@@ -168,6 +168,19 @@ def main():
     if not best_pt.exists():
         print("⚠️  best.pt not found in expected location — check runs/detect/ folder")
         return
+
+    # Strip optimizer state from best.pt and remove heavy last.pt/epoch*.pt checkpoints
+    try:
+        from ultralytics.utils.torch_utils import strip_optimizer
+        strip_optimizer(best_pt)
+    except Exception:
+        pass
+    for extra_pt in best_pt.parent.glob("*.pt"):
+        if extra_pt.name != "best.pt":
+            try:
+                extra_pt.unlink()
+            except Exception:
+                pass
 
     print(f"\n✅ Training complete!")
     print(f"   Best model: {best_pt}")

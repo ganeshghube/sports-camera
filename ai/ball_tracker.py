@@ -125,11 +125,11 @@ LATENCY_COMP = _env("LATENCY_COMP", 0.5, float)                 # residual laten
 GATE_MIN_FRAC = _env("GATE_MIN_FRAC", 0.05, float)              # min gate radius as fraction of frame width
 
 # Accuracy / display
-ROI_SIZE = _env("ROI_SIZE", 480, int)                  # native-pixel crop around the ball (grows with ball speed)
+ROI_SIZE = _env("ROI_SIZE", 320, int)                  # native-pixel crop around tracked ball (grows with ball speed)
 TRACK_HYSTERESIS = _env("TRACK_HYSTERESIS", 0.6, float)  # active track accepts conf >= MIN_TRACK_CONFIDENCE * this, if inside gate
 DEBUG_DETECTIONS = _env("DEBUG_DETECTIONS", False, bool)  # print raw model detections once per second
 PREVIEW_DRAW_BOX = _env("PREVIEW_DRAW_BOX", True, bool)  # draw the green ball box into the web preview frames
-BOX_MAX_COAST_SEC = _env("BOX_MAX_COAST_SEC", 0.15, float)  # hide predicted box if no real detection this long
+BOX_MAX_COAST_SEC = _env("BOX_MAX_COAST_SEC", 0.25, float)  # hide predicted box if no detection completed within this window
 
 SERIAL_PORT = _env("SERIAL_PORT", "COM5")
 SERIAL_BAUDRATE = _env("SERIAL_BAUDRATE", 115200, int)
@@ -334,6 +334,12 @@ class Detector:
 
             if not loaded_ov:
                 log(f"Loading native PyTorch/Ultralytics model: {model_path} on {self.device_used}...")
+                if self.predict_device == "cpu":
+                    try:
+                        # On multi-core CPUs, 4-6 intra-op threads reduces conv overhead vs default thread contention
+                        torch.set_num_threads(min(6, max(4, int(os.cpu_count() or 4))))
+                    except Exception:
+                        pass
                 self.yolo_model = YOLO(model_path)
                 self.ov_version = "PyTorch"
                 try:
@@ -345,7 +351,14 @@ class Detector:
             self.dynamic_imgsz = not loaded_ov
             self.class_filter = self._resolve_classes()
 
-            # Align CPU inference resolution with model training imgsz to avoid 640px CPU slowdown
+            n_params = 0
+            try:
+                if hasattr(self.yolo_model, "model") and hasattr(self.yolo_model.model, "parameters"):
+                    n_params = sum(int(p.numel()) for p in self.yolo_model.model.parameters())
+            except Exception:
+                n_params = 0
+
+            # Align CPU inference resolution with model size to avoid multi-hundred-ms CPU stalls
             try:
                 m_args = getattr(getattr(self.yolo_model, "model", None), "args", None)
                 if isinstance(m_args, dict) and m_args.get("imgsz"):
@@ -355,7 +368,8 @@ class Detector:
 
             if self.predict_device == "cpu" and AUTO_OPTIMIZE_IMGSZ:
                 target_sz = self.model_imgsz or 416
-                self.effective_imgsz = max(256, min(int(INPUT_SIZE), int(target_sz)))
+                cpu_cap = 416 if n_params > 15_000_000 else 480
+                self.effective_imgsz = max(256, min(int(INPUT_SIZE), int(target_sz), cpu_cap))
             else:
                 self.effective_imgsz = int(INPUT_SIZE)
 
@@ -373,7 +387,14 @@ class Detector:
             log(f"Model loaded ({self.device_used}, imgsz={self.effective_imgsz})")
             return True
         except Exception as exc:
-            self.error = f"Model load failed: {exc}"
+            err_txt = str(exc)
+            if "outside the supported Ultralytics checkpoint format" in err_txt or isinstance(exc, TypeError):
+                self.error = (
+                    f"Unsupported model checkpoint format ({model_path}): {exc}. "
+                    "Only Ultralytics YOLO detection .pt/.onnx models (not RF-DETR or raw state_dicts) are supported."
+                )
+            else:
+                self.error = f"Model load failed: {exc}"
             log(f"❌ {self.error}")
             return False
 
@@ -407,11 +428,14 @@ class Detector:
         return None
 
     def roi_imgsz(self, size):
-        """Inference size for a native-resolution crop (smaller = faster, still 1:1 pixels)."""
+        """Inference size for a native-resolution crop (compact 256-352px runs 2-3x faster on CPU with 1:1 ball pixels)."""
         if not self.dynamic_imgsz:
             return self.effective_imgsz
         s = int(np.ceil(float(size) / 32.0) * 32)
-        return max(256, min(self.effective_imgsz, s))
+        roi_cap = self.effective_imgsz
+        if self.predict_device == "cpu" and AUTO_OPTIMIZE_IMGSZ:
+            roi_cap = min(self.effective_imgsz, 320 if size <= 352 else 384)
+        return max(256, min(roi_cap, s))
 
     def _parse_results(self, results):
         dets = []
@@ -597,6 +621,7 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
         candidates = filtered
 
     have_track = prev_x is not None and prev_y is not None
+    weak_far_floor = max(0.24, float(MIN_TRACK_CONFIDENCE) * 0.9)
     enriched = []
     for d in candidates:
         cx = (d["box"][0] + d["box"][2]) / 2.0
@@ -604,10 +629,10 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
         color, plausible, c_adj = classify_ball_color(frame, d["box"])
         if not plausible and d["confidence"] < 0.55:
             continue
-        # Far outside the motion gate of an established track -> almost surely a false positive
+        # Reject only weak distant clutter; allow genuine medium/high-conf balls after sharp bat hits or camera cuts
         if have_track and gate_px:
             dist0 = ((cx - prev_x) ** 2 + (cy - prev_y) ** 2) ** 0.5
-            if dist0 > 3.2 * gate_px and d["confidence"] < 0.52:
+            if dist0 > 3.2 * gate_px and d["confidence"] < weak_far_floor:
                 continue
         fp_pen = static_fp.penalty(cx, cy, d["confidence"]) if static_fp is not None else 0.0
         enriched.append({**d, "_cx": cx, "_cy": cy, "ball_color": color, "_adj": c_adj + fp_pen})
@@ -618,14 +643,14 @@ def select_best_ball(detections, frame_w=None, frame_h=None, prev_x=None, prev_y
     if have_track:
         def score(d):
             dist = ((d["_cx"] - prev_x) ** 2 + (d["_cy"] - prev_y) ** 2) ** 0.5
-            dist_penalty = min(0.85, dist / max(frame_w or 640, 1))
+            dist_penalty = min(0.55, dist / max(frame_w or 640, 1))
             gate_pen = 0.0
             if gate_px:
                 if dist <= gate_px:
                     gate_pen = -0.18 * (1.0 - 0.5 * (dist / max(1.0, gate_px)))
                 else:
-                    gate_pen = min(0.65, (dist - gate_px) / gate_px * 0.30)
-            return d["confidence"] * 1.5 + d["_adj"] - dist_penalty * 0.60 - gate_pen
+                    gate_pen = min(0.35, (dist - gate_px) / gate_px * 0.22)
+            return d["confidence"] * 1.5 + d["_adj"] - dist_penalty * 0.45 - gate_pen
         best = max(enriched, key=score)
     else:
         best = max(enriched, key=lambda x: x["confidence"] + x["_adj"])
@@ -657,6 +682,7 @@ class BallTracker:
         self.P = np.eye(4, dtype=np.float64) * 1e4
         self.t = None          # timestamp the state is valid for
         self.t_meas = None     # timestamp of last real measurement (capture time)
+        self.t_inf_done = None  # wall perf_counter when last detection finished
         self.hits = 0
         self.last_seen = 0
         self.last_ball = None
@@ -798,6 +824,7 @@ class BallTracker:
             self.hits += 1
 
         self.t_meas = t_obs
+        self.t_inf_done = now
         self.last_seen = 0
         self.previous_x, self.previous_y, self.previous_time = x, y, t_obs
         self.last_meas_xy = (float(self.state[0]), float(self.state[1]))
@@ -857,12 +884,14 @@ class BallTracker:
         return (float(st_q[0]), float(st_q[1]))
 
     def gate_px(self, now=None, frame_w=640):
-        """Radius around the predicted position within which a detection fits the track."""
-        if not self.initialized or self.hits < 2:
+        """Radius around the predicted position scaled by actual inter-inference elapsed time."""
+        if not self.initialized or self.hits < 1:
             return None
         speed = (self.velocity_x ** 2 + self.velocity_y ** 2) ** 0.5
+        t_ref = time.perf_counter() if now is None else float(now)
+        dt_meas = max(0.08, min(0.55, (t_ref - self.t_meas) if self.t_meas is not None else 0.12))
         base = max(44.0, GATE_MIN_FRAC * float(frame_w))
-        return base + speed * 0.12 + self.last_seen * 0.035 * float(frame_w)
+        return base + speed * min(0.38, dt_meas * 1.25) + self.last_seen * 0.035 * float(frame_w)
 
     def predict(self, t=None):
         if not self.initialized or self.t_meas is None:
@@ -921,6 +950,82 @@ def calculate_zoom(bx, by, fw, fh, center_weight=0.5, max_zoom=3.0, min_zoom=1.0
 
 
 # ------------------------------------------------------------ CAMERA
+class _PrefetchVideoCapture:
+    """Read-ahead buffer wrapper for HTTP/YouTube video_test streams so CDN stalls don't freeze preview."""
+
+    def __init__(self, cap, max_buffer=60):
+        self._cap = cap
+        self._q = queue.Queue(maxsize=max_buffer)
+        self._lock = threading.Lock()
+        self._stop = False
+        self._eof = False
+        self._thread = threading.Thread(target=self._fill, daemon=True, name="http-video-prefetch")
+        self._thread.start()
+
+    def _clear_queue(self):
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _fill(self):
+        while not self._stop:
+            if self._q.full():
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                if self._stop or self._cap is None:
+                    break
+                ok, frame = self._cap.read()
+            if not ok or frame is None:
+                self._eof = True
+                time.sleep(0.05)
+                continue
+            self._eof = False
+            while not self._stop:
+                try:
+                    self._q.put(frame, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+
+    def isOpened(self):
+        return self._cap is not None and self._cap.isOpened()
+
+    def read(self):
+        if self._stop:
+            return False, None
+        try:
+            frame = self._q.get(timeout=0.35 if self._eof else 2.5)
+            return True, frame
+        except queue.Empty:
+            return False, None
+
+    def get(self, prop_id):
+        with self._lock:
+            return self._cap.get(prop_id) if self._cap is not None else 0.0
+
+    def set(self, prop_id, value):
+        with self._lock:
+            self._clear_queue()
+            self._eof = False
+            return self._cap.set(prop_id, value) if self._cap is not None else False
+
+    def release(self):
+        self._stop = True
+        self._clear_queue()
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.6)
+        with self._lock:
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+
+
 class CameraReader:
     """Latest-frame reader with automatic reconnect for network/USB/Pi/video-test sources."""
 
@@ -1069,9 +1174,10 @@ class CameraReader:
             log(f"Opening video test source: {src[:120]}")
             is_http = src.startswith(("http://", "https://"))
             if is_http:
-                # Allow FFmpeg to auto-reconnect on transient YouTube CDN hiccups
+                # Allow FFmpeg to auto-reconnect fast on transient YouTube CDN hiccups
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                    "reconnect;1|reconnect_streamed;1|reconnect_delay_max;2|rw_timeout;8000000"
+                    "reconnect;1|reconnect_streamed;1|reconnect_on_network_error;1|"
+                    "reconnect_on_http_error;4xx,5xx|reconnect_delay_max;1|rw_timeout;4000000"
                 )
             cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG) if is_http else cv2.VideoCapture(src)
             if not cap.isOpened():
@@ -1081,7 +1187,7 @@ class CameraReader:
                 self.error = "Cannot decode video test source"
                 return None
             try:
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 2 if is_http else 1)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 16 if is_http else 1)
                 self.video_total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
                 fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
                 self.video_fps = fps_v if 5.0 <= fps_v <= 120.0 else 25.0
@@ -1089,7 +1195,7 @@ class CameraReader:
             except Exception:
                 self.video_total_frames = 0
                 self.video_fps = 25.0
-            return cap
+            return _PrefetchVideoCapture(cap, max_buffer=60) if is_http else cap
         elif ctype in ("android", "phone"):
             if not os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"):
                 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
@@ -1216,7 +1322,7 @@ class CameraReader:
             return cap
         try:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            if ctype != "network":
+            if ctype != "network" and not isinstance(cap, _PrefetchVideoCapture):
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
                 cap.set(cv2.CAP_PROP_FPS, int(cfg.get("fps") or 30))
@@ -1287,15 +1393,16 @@ class CameraReader:
                 if ctype == "video_test" and self.cap is not None:
                     video_fails += 1
                     if self.config.get("video_loop", True):
-                        if video_fails == 1:
+                        # Only attempt EOF rewind after consecutive misses (avoids blocking HTTP seeks on transient glitches)
+                        if video_fails == 3:
                             try:
-                                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                                self.video_frame_idx = 0
-                                continue
+                                if self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0):
+                                    self.video_frame_idx = 0
+                                    continue
                             except Exception:
                                 pass
                         # HTTP/YouTube streams often cannot seek via CAP_PROP_POS_FRAMES; reopen cleanly
-                        if video_fails >= 3:
+                        if video_fails >= 5:
                             log("Reopening video test stream…")
                             self._release_capture(self.cap)
                             self.cap = None
@@ -1758,12 +1865,10 @@ def main():
                 continue
             t0 = time.perf_counter()
             try:
-                dets = []
+                # Strictly single-pass per cycle: fast ROI when locked on active ball, else single full-frame search.
                 if hint is not None:
                     dets = _detect_roi(detector, f_copy, hint[0], hint[1], hint[2])
-                    if not dets and hint[3] > 0:
-                        dets = _detect_roi(detector, f_copy, hint[0], hint[1], int(hint[2] * 1.45))
-                if not dets and (hint is None or hint[3] == 0):
+                else:
                     dets = detector.detect(f_copy)
             except Exception as e:
                 log(f"Inference error: {e}")
@@ -1889,12 +1994,13 @@ def main():
                             inf_pending["frame_time"] = cam.frame_time
                             inf_pending["capture_mono"] = frame_mono or now
                             hint = None
-                            if tracker.initialized and tracker.last_seen <= 2:
+                            if tracker.initialized and tracker.last_seen == 0:
                                 hp = tracker.predict_at(frame_mono or now)
                                 if hp is not None:
                                     spd = (tracker.velocity_x ** 2 + tracker.velocity_y ** 2) ** 0.5
-                                    roi_sz = int(min(min(w, h), max(256, ROI_SIZE + 0.28 * spd)))
-                                    hint = (hp[0], hp[1], roi_sz, tracker.last_seen)
+                                    dt_pred = max(0.05, min(0.30, (frame_mono or now) - (tracker.t_meas or now)))
+                                    roi_sz = int(min(min(w, h), max(256, min(448, ROI_SIZE + spd * dt_pred * 0.9))))
+                                    hint = (hp[0], hp[1], roi_sz, 0)
                             inf_pending["hint"] = hint
                             last_inference_at = now
                             inf_event.set()
@@ -1930,7 +2036,7 @@ def main():
                         + f" | picked={'yes' if raw_ball else 'no'}")
                 if raw_ball is not None and float(raw_ball.get("confidence", 0.0)) < MIN_TRACK_CONFIDENCE:
                     keep = False
-                    if pred_xy is not None and gate and tracker.hits >= 3:
+                    if pred_xy is not None and gate and tracker.hits >= 1:
                         d_in = ((raw_ball["x"] - pred_xy[0]) ** 2 + (raw_ball["y"] - pred_xy[1]) ** 2) ** 0.5
                         if d_in <= gate and float(raw_ball["confidence"]) >= MIN_TRACK_CONFIDENCE * TRACK_HYSTERESIS:
                             keep = True
@@ -2053,9 +2159,10 @@ def main():
                 })
 
             box_ball = None
-            if ball is not None:
-                age = (now - tracker.t_meas) if tracker.t_meas is not None else 999.0
-                if not ball.get("predicted", False) or age <= BOX_MAX_COAST_SEC:
+            if ball is not None and tracker.last_seen == 0:
+                age_done = (now - tracker.t_inf_done) if tracker.t_inf_done is not None else 999.0
+                box_limit = min(0.45, max(BOX_MAX_COAST_SEC, tracker.latency * 1.35 + 0.06))
+                if not ball.get("predicted", False) or age_done <= box_limit:
                     box_ball = ball
             if PREVIEW_DRAW_BOX or SHOW_DEBUG_WINDOW:
                 draw_ball(frame, box_ball)

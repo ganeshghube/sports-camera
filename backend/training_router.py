@@ -309,6 +309,73 @@ def _validate_candidate_model(candidate_pt: Path, candidate_metrics: dict | None
     return True, comparison, "Candidate validated against active model without regression."
 
 
+def _prune_training_artifacts(keep_backups: int = 5, keep_runs: int = 1):
+    """Prevent old runs/detect checkpoints and duplicate model backups from filling disk."""
+    runs_detect = ROOT / "runs" / "detect"
+    if runs_detect.exists():
+        run_dirs = sorted(
+            [d for d in runs_detect.iterdir() if d.is_dir()],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        for idx, d in enumerate(run_dirs):
+            if idx >= keep_runs:
+                shutil.rmtree(d, ignore_errors=True)
+            else:
+                wdir = d / "weights"
+                if wdir.exists():
+                    for wf in wdir.glob("epoch*.pt"):
+                        wf.unlink(missing_ok=True)
+                    last_pt = wdir / "last.pt"
+                    if last_pt.exists():
+                        last_pt.unlink(missing_ok=True)
+                    best_w = wdir / "best.pt"
+                    if best_w.exists() and best_w.stat().st_size > 80 * 1024 * 1024:
+                        try:
+                            from ultralytics.utils.torch_utils import strip_optimizer
+                            strip_optimizer(best_w)
+                        except Exception:
+                            pass
+
+    if BACKUP_DIR.exists():
+        import hashlib
+        seen_hashes: set[str] = set()
+        bdirs = sorted(
+            [d for d in BACKUP_DIR.iterdir() if d.is_dir() and (d / "best.pt").exists()],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        kept = 0
+        for d in bdirs:
+            pt = d / "best.pt"
+            h = hashlib.sha256()
+            with pt.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            if digest in seen_hashes or kept >= keep_backups:
+                shutil.rmtree(d, ignore_errors=True)
+            else:
+                seen_hashes.add(digest)
+                kept += 1
+
+
+def _validate_yolo_checkpoint(pt_path: Path):
+    """Verify an uploaded .pt checkpoint is a runnable Ultralytics YOLO detection model."""
+    import torch
+    ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict) or ("model" not in ckpt and "ema" not in ckpt):
+        raise ValueError("checkpoint dictionary lacks a YOLO 'model' or 'ema' module")
+    mod = ckpt.get("model") or ckpt.get("ema")
+    if isinstance(mod, dict) or not hasattr(mod, "forward"):
+        raise TypeError(
+            "checkpoint stores a raw state_dict instead of an Ultralytics YOLO DetectionModel "
+            "(for example RF-DETR or custom weights.pt)"
+        )
+    from ultralytics import YOLO
+    YOLO(str(pt_path))
+
+
 def _yt_dlp_base_opts() -> dict:
     """Resilient yt-dlp options avoiding strict combined MP4 format errors."""
     return {
@@ -325,7 +392,7 @@ def _yt_dlp_base_opts() -> dict:
 
 
 def _select_best_video_stream(info: dict) -> str | None:
-    """Pick the best playable video stream URL without requiring muxed audio."""
+    """Pick a smooth H.264/MP4 <=720p stream first (fast CPU decode & low CDN stalls), falling back to <=1080p."""
     formats = info.get("formats") or []
     valid_video = [
         f for f in formats
@@ -334,12 +401,22 @@ def _select_best_video_stream(info: dict) -> str | None:
         and (f.get("protocol") or "").startswith(("http", "m3u8"))
     ]
     if valid_video:
+        h264_720 = [
+            f for f in valid_video
+            if f.get("ext") == "mp4"
+            and 240 <= (f.get("height") or 0) <= 720
+            and str(f.get("vcodec") or "").startswith("avc1")
+        ]
         mp4_hd = [
             f for f in valid_video
             if f.get("ext") == "mp4" and (f.get("height") or 0) <= 1080
         ]
-        pool = mp4_hd or valid_video
-        pool.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        pool = h264_720 or mp4_hd or valid_video
+        pool.sort(key=lambda f: (
+            1 if str(f.get("vcodec") or "").startswith("avc1") else 0,
+            f.get("height") or 0,
+            f.get("tbr") or 0,
+        ), reverse=True)
         return pool[0]["url"]
 
     return info.get("url")
@@ -612,13 +689,16 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
                                 _state["progress"] = 100
                                 _notify_tracker(camera_control, loop_getter)
                                 _record_model_history(best, _state.get("metrics", {}))
+                                _prune_training_artifacts(keep_runs=0)
                                 _log("🎉 New model deployed and hot-reloaded into live camera feed!")
                             else:
                                 _state["phase"] = "deploy failed"
                                 _log("⚠️ Model deploy failed, but trained weights are saved in runs/")
                     else:
+                        _prune_training_artifacts()
                         _log("Click 'Deploy Model' to activate it.")
                 else:
+                    _prune_training_artifacts()
                     _state["status"] = "error"
                     _state["phase"] = "training failed"
                     _log("❌ Training process did not produce best.pt")
@@ -1025,6 +1105,27 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             raise HTTPException(413, "Model file exceeds 500 MB limit.")
 
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        for stale_tmp in list(MODELS_DIR.glob("upload_*.pt.tmp")) + list(MODELS_DIR.glob("upload_*.tmp.pt")):
+            try:
+                stale_tmp.unlink()
+            except Exception:
+                pass
+
+        tmp_pt = MODELS_DIR / f"upload_{int(time.time() * 1000)}.tmp.pt"
+        tmp_pt.write_bytes(body)
+        try:
+            _validate_yolo_checkpoint(tmp_pt)
+        except Exception as exc:
+            try:
+                tmp_pt.unlink()
+            except Exception:
+                pass
+            raise HTTPException(
+                400,
+                f"Uploaded .pt model is not a compatible Ultralytics YOLO checkpoint ({exc}). "
+                "Export your model as a YOLOv8/YOLO11 .pt checkpoint (RF-DETR/raw state_dicts cannot run here)."
+            )
+
         dst_pt = MODELS_DIR / "best.pt"
         if dst_pt.exists():
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1032,9 +1133,8 @@ def build_router(auth_dep, frame_getter=None, camera_control=None, store=None, t
             bdir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dst_pt, bdir / "best.pt")
 
-        tmp_pt = MODELS_DIR / f"upload_{int(time.time() * 1000)}.pt.tmp"
-        tmp_pt.write_bytes(body)
         shutil.move(str(tmp_pt), str(dst_pt))
+        _prune_training_artifacts()
 
         _notify_tracker(camera_control, loop_getter)
         _record_model_history(f"uploaded:{Path(filename).name}", {})
